@@ -597,7 +597,7 @@
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">用户模型名</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">API服务商</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">服务商模型</th>
-                                <th style="text-align: center; padding: 8px; border: 1px solid #e2e8f0; width: 48px;">兜底</th>
+                                <th style="text-align: center; padding: 8px; border: 1px solid #e2e8f0; width: 56px; white-space: nowrap;">兜底</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">兜底服务商</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">兜底模型</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0; width: 70px;">状态</th>
@@ -1202,7 +1202,7 @@
                 </td>
                 <td style="padding: 6px; border: 1px solid #e2e8f0;">
                     <select class="mapping-fallback-model" style="width: 100%; padding: 6px;">
-                        ${renderProviderModelOptions(fallbackProviderVal, fallbackModelVal)}
+                        ${renderProviderModelOptions(fallbackProviderVal, fallbackModelVal, '-- 选择 --')}
                     </select>
                 </td>
                 <td class="mapping-status" style="padding: 6px; border: 1px solid #e2e8f0; font-size: 11px; color: #666;"></td>
@@ -1314,7 +1314,7 @@
                 autoSave();
             });
             fallbackProviderSelect.addEventListener('change', function() {
-                fallbackModelSelect.innerHTML = renderProviderModelOptions(this.value, '');
+                fallbackModelSelect.innerHTML = renderProviderModelOptions(this.value, '', '-- 选择 --');
                 if (!fallbackModelSelect.value) {
                     const firstModel = Array.from(fallbackModelSelect.options).find(o => o.value);
                     if (firstModel) fallbackModelSelect.value = firstModel.value;
@@ -1361,7 +1361,7 @@
             if (!enabled || !providerSel || !modelSel) return;
             enabled.checked = false;
             providerSel.value = '';
-            modelSel.innerHTML = renderProviderModelOptions('', '');
+            modelSel.innerHTML = renderProviderModelOptions('', '', '-- 选择 --');
             providerSel.disabled = true;
             modelSel.disabled = true;
             if (typeof tr._autoSave === 'function') tr._autoSave();
@@ -1424,10 +1424,11 @@
             tr.remove();
         }
 
-        function renderProviderModelOptions(providerId, selected) {
-            if (!providerId) return '<option value="">-- 先选择服务商 --</option>';
+        function renderProviderModelOptions(providerId, selected, emptyText) {
+            const noProviderText = emptyText || '-- 先选择服务商 --';
+            if (!providerId) return `<option value="">${noProviderText}</option>`;
             const p = providers.find(x => x.id === providerId);
-            if (!p) return '<option value="">-- 先选择服务商 --</option>';
+            if (!p) return `<option value="">${noProviderText}</option>`;
             const models = (p.model || '').split(';').map(s => s.trim()).filter(s => s);
             if (models.length === 0) return '<option value="">-- 该服务商无模型 --</option>';
             // 必须保留空占位：否则第一个模型会被浏览器默认选中，
