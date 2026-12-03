@@ -91,7 +91,7 @@
         <h1>
             <span>📊 Token 统计日志</span>
             <div class="nav-links" style="display: flex; align-items: center; gap: 15px;">
-                <a href="https://github.com/kehuai007/switchai" target="_blank" style="font-size: 12px; color: #667eea; text-decoration: none;">v1.1.5</a>
+                <a id="appVersion" href="https://github.com/kehuai007/switchai" target="_blank" style="font-size: 12px; color: #667eea; text-decoration: none;">v1.1.7</a>
                 <a href="/">← 返回首页</a>
             </div>
         </h1>
@@ -1088,6 +1088,18 @@
             await loadHistory();
             connectWebSocket();
             connectStatsWebSocket();
+        })();
+    </script>
+    <script>
+        // 版本徽标读取构建时注入的版本，避免每次发布手改 HTML。
+        (async () => {
+            try {
+                const res = await fetch('/api/version');
+                if (!res.ok) return;
+                const data = await res.json();
+                const el = document.getElementById('appVersion');
+                if (el && data.version) el.textContent = data.version;
+            } catch (_) { /* 版本展示失败不影响页面 */ }
         })();
     </script>
 </body>

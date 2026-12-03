@@ -19,6 +19,7 @@ import (
 	"switchai/proxy"
 	"switchai/quota"
 	"switchai/stats"
+	"switchai/update"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -94,6 +95,8 @@ func RegisterRoutes(r *gin.Engine) {
 	// 登录 API (不需要认证)
 	r.POST("/api/login", login)
 	r.POST("/api/logout", logout)
+	// 版本信息（不需要认证；前端版本徽标动态读取，避免发布时手改 HTML）
+	r.GET("/api/version", getVersion)
 
 	// 需要认证的 API 路由组
 	api := r.Group("/api")
@@ -266,6 +269,15 @@ func logout(c *gin.Context) {
 	}
 	c.SetCookie(loginCookie, "", -1, "/", "", false, true)
 	c.JSON(http.StatusOK, gin.H{"message": "已退出登录"})
+}
+
+// getVersion 返回当前进程版本与 commit（构建时 -ldflags 注入）。
+// 前端版本徽标通过它动态展示，避免每次发布手改静态 HTML。
+func getVersion(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{
+		"version": update.CurrentVersion.String(),
+		"commit":  update.CurrentCommit,
+	})
 }
 
 // totpVerify 验证 TOTP 验证码（绑定时使用）
