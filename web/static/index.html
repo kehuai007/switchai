@@ -597,10 +597,11 @@
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">用户模型名</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">API服务商</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">服务商模型</th>
+                                <th style="text-align: center; padding: 8px; border: 1px solid #e2e8f0; width: 48px;">兜底</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">兜底服务商</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">兜底模型</th>
-                                <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0; width: 80px;">状态</th>
-                                <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">操作</th>
+                                <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0; width: 70px;">状态</th>
+                                <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0; width: 150px; white-space: nowrap;">操作</th>
                             </tr>
                         </thead>
                         <tbody id="mappingsTbody"></tbody>
@@ -1190,10 +1191,10 @@
                         ${renderProviderModelOptions(providerIdVal, providerModelVal)}
                     </select>
                 </td>
+                <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center;">
+                    <input type="checkbox" class="mapping-fallback-enabled" title="启用兜底" style="width: auto; cursor: pointer; vertical-align: middle;" ${fallbackEnabledVal ? 'checked' : ''}>
+                </td>
                 <td style="padding: 6px; border: 1px solid #e2e8f0;">
-                    <label style="display: flex; align-items: center; gap: 4px; font-size: 11px; color: #666; margin-bottom: 4px; cursor: pointer;">
-                        <input type="checkbox" class="mapping-fallback-enabled" style="width: auto; cursor: pointer;" ${fallbackEnabledVal ? 'checked' : ''}> 启用兜底
-                    </label>
                     <select class="mapping-fallback-provider" style="width: 100%; padding: 6px;">
                         <option value="">-- 无 --</option>
                         ${providers.map(p => `<option value="${p.id}" ${p.id === fallbackProviderVal ? 'selected' : ''}>${p.name}</option>`).join('')}
@@ -1203,11 +1204,11 @@
                     <select class="mapping-fallback-model" style="width: 100%; padding: 6px;">
                         ${renderProviderModelOptions(fallbackProviderVal, fallbackModelVal)}
                     </select>
-                    <button type="button" class="btn-danger" style="margin-top: 4px; font-size: 11px; padding: 3px 8px;" onclick="clearMappingFallback(this.closest('tr'))">清空兜底</button>
                 </td>
                 <td class="mapping-status" style="padding: 6px; border: 1px solid #e2e8f0; font-size: 11px; color: #666;"></td>
-                <td style="padding: 6px; border: 1px solid #e2e8f0;">
-                    <button type="button" class="btn-danger" onclick="deleteMappingRow(this.closest('tr'))">删除</button>
+                <td style="padding: 6px; border: 1px solid #e2e8f0; white-space: nowrap;">
+                    <button type="button" class="btn-primary" style="font-size: 11px; padding: 5px 8px; margin-right: 4px; white-space: nowrap;" onclick="clearMappingFallback(this.closest('tr'))">清空兜底</button>
+                    <button type="button" class="btn-danger" style="font-size: 11px; padding: 5px 8px; white-space: nowrap;" onclick="deleteMappingRow(this.closest('tr'))">删除</button>
                 </td>
             `;
 
