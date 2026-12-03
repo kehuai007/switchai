@@ -168,6 +168,9 @@ CREATE TABLE IF NOT EXISTS model_mappings (
 	user_model TEXT NOT NULL,
 	provider_id TEXT NOT NULL,
 	provider_model TEXT NOT NULL,
+	fallback_enabled INTEGER DEFAULT 0,
+	fallback_provider_id TEXT DEFAULT '',
+	fallback_provider_model TEXT DEFAULT '',
 	created_at TEXT NOT NULL,
 	UNIQUE(server_key_id, user_model),
 	FOREIGN KEY (server_key_id) REFERENCES server_keys(id) ON DELETE CASCADE
@@ -191,33 +194,69 @@ func TestConfig_AddMapping_GetMappingForRouting(t *testing.T) {
 	if err := cfg.AddProvider(p); err != nil {
 		t.Fatalf("AddProvider: %v", err)
 	}
+	p2 := Provider{
+		ID: "p2", Name: "P2", BaseURL: "http://y", APIKey: "k2",
+		Model: "M;N", IsActive: true, CreatedAt: time.Now().Format(time.RFC3339), Order: 2,
+	}
+	if err := cfg.AddProvider(p2); err != nil {
+		t.Fatalf("AddProvider p2: %v", err)
+	}
 
 	sk := ServerKey{Key: "sk-test", Remark: "test", IsEnabled: true, Order: 1}
 	if err := cfg.AddServerKey(sk); err != nil {
 		t.Fatalf("AddServerKey: %v", err)
 	}
+	// AddServerKey 按值传参，ID 在内部生成，需要从内存列表取回。
+	keyID := cfg.GetServerKeys()[0].ID
 
-	// 添加映射
-	m, err := cfg.AddMapping(sk.ID, ModelMapping{
+	// 添加映射（带兜底）
+	m, err := cfg.AddMapping(keyID, ModelMapping{
 		UserModel: "claude-sonnet-4-5", ProviderID: p.ID, ProviderModel: "Y",
+		FallbackEnabled: true, FallbackProviderID: p2.ID, FallbackProviderModel: "N",
 	})
 	if err != nil {
 		t.Fatalf("AddMapping: %v", err)
 	}
-	if m.ID == "" || m.UserModel != "claude-sonnet-4-5" || m.ServerKeyID != sk.ID || m.ProviderID != p.ID || m.ProviderModel != "Y" || m.CreatedAt == "" {
+	if m.ID == "" || m.UserModel != "claude-sonnet-4-5" || m.ServerKeyID != keyID || m.ProviderID != p.ID || m.ProviderModel != "Y" || m.CreatedAt == "" {
 		t.Errorf("AddMapping returned incomplete mapping: %+v", m)
 	}
+	if !m.FallbackEnabled || m.FallbackProviderID != p2.ID || m.FallbackProviderModel != "N" {
+		t.Errorf("AddMapping fallback = enabled:%v %q/%q, want true %q/ N", m.FallbackEnabled, m.FallbackProviderID, m.FallbackProviderModel, p2.ID)
+	}
 
-	// 查路由
-	mapping, provider, err := cfg.GetMappingForRouting(sk.ID, "claude-sonnet-4-5")
+	// 查路由（兜底字段应一并返回）
+	mapping, provider, err := cfg.GetMappingForRouting(keyID, "claude-sonnet-4-5")
 	if err != nil {
 		t.Fatalf("GetMappingForRouting: %v", err)
 	}
 	if mapping.ProviderModel != "Y" {
 		t.Errorf("got ProviderModel=%q, want Y", mapping.ProviderModel)
 	}
+	if mapping.FallbackProviderID != p2.ID || mapping.FallbackProviderModel != "N" {
+		t.Errorf("routed mapping fallback = %q/%q, want %q/ N", mapping.FallbackProviderID, mapping.FallbackProviderModel, p2.ID)
+	}
 	if provider.ID != p.ID {
 		t.Errorf("got provider ID=%q, want %q", provider.ID, p.ID)
+	}
+
+	// 更新兜底后应立即生效
+	if err := cfg.UpdateMapping(keyID, m.ID, ModelMapping{
+		UserModel: "claude-sonnet-4-5", ProviderID: p.ID, ProviderModel: "Y",
+		FallbackEnabled: true, FallbackProviderID: p2.ID, FallbackProviderModel: "M",
+	}); err != nil {
+		t.Fatalf("UpdateMapping: %v", err)
+	}
+	updated, _, err := cfg.GetMappingForRouting(keyID, "claude-sonnet-4-5")
+	if err != nil {
+		t.Fatalf("GetMappingForRouting after update: %v", err)
+	}
+	if updated.FallbackProviderModel != "M" {
+		t.Errorf("updated fallback model = %q, want M", updated.FallbackProviderModel)
+	}
+	// 内存中的 server key 映射也应同步
+	keys := cfg.GetServerKeys()
+	if len(keys) != 1 || len(keys[0].Mappings) != 1 || keys[0].Mappings[0].FallbackProviderModel != "M" {
+		t.Errorf("in-memory mapping not synced: %+v", keys)
 	}
 }
 
@@ -713,8 +752,8 @@ func TestSetProviderQuotaBlockEnabled_Persists(t *testing.T) {
 		ID: "test-provider-1", Name: "Test",
 		BaseURL: "https://api.minimaxi.com", APIKey: "sk-test",
 		Model: "general", IsActive: true,
-		CreatedAt:   time.Now().Format(time.RFC3339),
-		Order:       1,
+		CreatedAt:      time.Now().Format(time.RFC3339),
+		Order:          1,
 		IsOpenAIFormat: false,
 	}
 	if err := cfg.AddProvider(p); err != nil {
@@ -753,8 +792,8 @@ func TestSetProviderQuotaBlockEnabled_OffRoundTrips(t *testing.T) {
 		ID: "p-toggle", Name: "P",
 		BaseURL: "https://api.minimaxi.com", APIKey: "sk-test",
 		Model: "general", IsActive: true,
-		CreatedAt:   time.Now().Format(time.RFC3339),
-		Order:       1,
+		CreatedAt:      time.Now().Format(time.RFC3339),
+		Order:          1,
 		IsOpenAIFormat: false,
 	}
 	if err := cfg.AddProvider(p); err != nil {

@@ -469,14 +469,165 @@ func RewriteMaxCompletionTokensAsMaxTokens(body []byte) ([]byte, bool) {
 	return rewriteTokenLimitParam(body, "max_completion_tokens", "max_tokens")
 }
 
-// resolveRouteTarget 根据 keyID + userModel 解析出真正的目标 provider 与其下模型名
-// 返回 (*Provider, provider_model, error)
-func resolveRouteTarget(keyID, userModel string) (*config.Provider, string, error) {
+// resolveRouteTarget 根据 keyID + userModel 解析出真正的目标 provider 与其下模型名，
+// 同时返回映射本身（用于读取兜底配置）。
+func resolveRouteTarget(keyID, userModel string) (*config.ModelMapping, *config.Provider, string, error) {
 	mapping, provider, err := config.GetConfig().GetMappingForRouting(keyID, userModel)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
-	return provider, mapping.ProviderModel, nil
+	return mapping, provider, mapping.ProviderModel, nil
+}
+
+// isFallbackStatus 判断上游状态码是否属于“模型不可用、值得切换兜底”的情况：
+// 鉴权失败、额度/限流、模型不存在、超时、服务端错误。
+// 400/409/413/422 等请求本身错误不在此列，避免兜底掩盖真正的问题。
+func isFallbackStatus(status int) bool {
+	switch status {
+	case http.StatusUnauthorized,
+		http.StatusPaymentRequired,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
+// resolveFallbackTarget 解析映射里配置的兜底目标。
+// 未勾选启用、未配置、provider 不存在/已停用、或与主目标完全相同时返回 ok=false。
+func resolveFallbackTarget(mapping *config.ModelMapping) (*config.Provider, string, bool) {
+	if mapping == nil || !mapping.FallbackEnabled {
+		return nil, "", false
+	}
+	if mapping.FallbackProviderID == "" || mapping.FallbackProviderModel == "" {
+		return nil, "", false
+	}
+	if mapping.FallbackProviderID == mapping.ProviderID &&
+		mapping.FallbackProviderModel == mapping.ProviderModel {
+		return nil, "", false
+	}
+	provider := config.GetConfig().GetProviderByID(mapping.FallbackProviderID)
+	if provider == nil || !provider.IsActive {
+		return nil, "", false
+	}
+	return provider, mapping.FallbackProviderModel, true
+}
+
+// buildUpstreamRequest 用「原始请求体」为指定 provider/model 构建一次上游请求。
+// 每次调用都从原始 body 重新解析、替换模型名并做协议转换，保证兜底重试
+// 不会受上一次转换后的请求体影响（例如 Anthropic→OpenAI 转换后再转换回去会失真）。
+// 返回值：请求对象、用于重试的请求体、用于历史记录的请求体。
+func buildUpstreamRequest(c *gin.Context, originalBody []byte, provider *config.Provider, providerModel string, isIncomingOpenAIFormat bool, requestID string) (*http.Request, []byte, string, error) {
+	bodyBytes := originalBody
+	modifiedRequestBody := string(originalBody)
+
+	// 构建目标 URL
+	// 如果 BaseURL 已经是完整路径（包含 /v1/），只替换路径部分；否则拼接路径
+	targetURL := provider.BaseURL
+	if strings.Contains(targetURL, "/v1/") {
+		idx := strings.Index(targetURL, "/v1/")
+		targetURL = targetURL[:idx] + c.Request.URL.Path
+		if c.Request.URL.RawQuery != "" {
+			targetURL += "?" + c.Request.URL.RawQuery
+		}
+	} else {
+		targetURL = strings.TrimSuffix(targetURL, "/") + c.Request.URL.Path
+		if c.Request.URL.RawQuery != "" {
+			targetURL += "?" + c.Request.URL.RawQuery
+		}
+	}
+
+	// 解析请求体、替换模型参数并做格式转换
+	if len(bodyBytes) > 0 && json.Valid(bodyBytes) {
+		var requestBody map[string]interface{}
+		if err := json.Unmarshal(bodyBytes, &requestBody); err == nil {
+			requestBody["model"] = providerModel
+			logger.Info("Replaced with provider model: %s", providerModel)
+
+			if provider.IsOpenAIFormat && !isIncomingOpenAIFormat {
+				logger.Info("Converting Anthropic request to OpenAI format")
+				requestBody = convertClaudeToOpenAI(requestBody)
+				targetURL = provider.ChatEndpointURL()
+			} else if !provider.IsOpenAIFormat && isIncomingOpenAIFormat {
+				logger.Info("Converting OpenAI request to Anthropic format")
+				requestBody = convertOpenAIToClaudeRequest(requestBody)
+				targetURL = provider.ChatEndpointURL()
+			} else if provider.IsOpenAIFormat && isIncomingOpenAIFormat {
+				targetURL = provider.ChatEndpointURL()
+			}
+
+			if applyToolReasoningCompat(requestBody, providerModel, provider.IsOpenAIFormat) {
+				logger.Info("⚠️ 模型 %s 带 tools，已自动关闭 reasoning_effort 以兼容上游", providerModel)
+			}
+
+			bodyBytes, _ = json.Marshal(requestBody)
+			modifiedRequestBody = string(bodyBytes)
+		}
+	}
+
+	logger.Info("📡 代理转发 - Provider: %s, BaseURL: %s, Path: %s → Target: %s", provider.Name, provider.BaseURL, c.Request.URL.Path, targetURL)
+
+	req, err := http.NewRequest(c.Request.Method, targetURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	// 复制请求头，但替换 API Key
+	for key, values := range c.Request.Header {
+		// 跳过客户端的网关凭证：Authorization 与 x-api-key 都可能是我们的 key，
+		// 绝不能原样透传给上游，否则会把网关密钥泄露给服务商。
+		if strings.EqualFold(key, "Authorization") || strings.EqualFold(key, "X-Api-Key") {
+			continue
+		}
+		for _, value := range values {
+			req.Header.Add(key, value)
+		}
+	}
+
+	// 设置正确的 API Key
+	req.Header.Set("Authorization", "Bearer "+provider.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	// 把网关的 request id 透传给上游（AI-MANA 代理会写入审计并原样返回），
+	// 便于在 switchai 日志与上游 /admin 之间用同一个 ID 排查路由。
+	req.Header.Set("x-request-id", requestID)
+
+	return req, bodyBytes, modifiedRequestBody, nil
+}
+
+// proxyAttempt 表示一次向某个 provider/model 的转发结果。
+type proxyAttempt struct {
+	resp                *http.Response
+	provider            *config.Provider
+	providerModel       string
+	modifiedRequestBody string
+	retryCount          int
+	err                 error
+}
+
+// doProxyAttempt 构建并发送一次上游请求（内部仍保留原有 3 次重试机制）。
+func doProxyAttempt(c *gin.Context, originalBody []byte, provider *config.Provider, providerModel string, isIncomingOpenAIFormat bool, requestID string) proxyAttempt {
+	attempt := proxyAttempt{provider: provider, providerModel: providerModel}
+
+	req, bodyForRetry, modifiedRequestBody, err := buildUpstreamRequest(c, originalBody, provider, providerModel, isIncomingOpenAIFormat, requestID)
+	if err != nil {
+		attempt.err = err
+		return attempt
+	}
+	attempt.modifiedRequestBody = modifiedRequestBody
+
+	resp, finalAttempt, err := doRequestWithRetry(req, bodyForRetry, provider, 3)
+	attempt.resp = resp
+	attempt.err = err
+	if finalAttempt > 0 {
+		attempt.retryCount = finalAttempt - 1
+	}
+	return attempt
 }
 
 func proxyHandler(c *gin.Context) {
@@ -538,8 +689,8 @@ func proxyHandler(c *gin.Context) {
 	// userModel 保留用户原始请求的模型名（mapping 之前的值），用于历史记录
 	userModel := requestedModel
 
-	// 严格模式：通过 key + user_model 路由
-	provider, providerModel, err := resolveRouteTarget(keyID, userModel)
+	// 严格模式：通过 key + user_model 路由（mapping 同时带回兜底配置）
+	mapping, provider, providerModel, err := resolveRouteTarget(keyID, userModel)
 	if err != nil {
 		status := http.StatusForbidden
 		if errors.Is(err, config.ErrConfiguredProviderMissing) {
@@ -549,142 +700,80 @@ func proxyHandler(c *gin.Context) {
 		return
 	}
 
+	// 解析原始请求体判断是否流式（两种转发路径共用；不修改 bodyBytes）
+	isStream := false
+	if len(bodyBytes) > 0 && json.Valid(bodyBytes) {
+		var probe map[string]interface{}
+		if json.Unmarshal(bodyBytes, &probe) == nil {
+			if stream, ok := probe["stream"].(bool); ok {
+				isStream = stream
+			}
+		}
+	}
+
+	clientIP := c.ClientIP()
+	fallbackProvider, fallbackModel, hasFallback := resolveFallbackTarget(mapping)
+
 	// Quota gate: 当 provider 的额度被 toggle ON 且任一窗口 >= 阈值时，
-	// 在 URL 构建之前直接返回 403，避免把请求再扔给上游继续计费。
+	// 配置了兜底就直接切兜底；否则在 URL 构建之前返回 403，避免继续计费。
 	// 阈值由用户在 UI 配置（默认 99）；防御 <=0 走 DB DEFAULT 99 兜底。
 	threshold := provider.QuotaBlockThreshold
 	if threshold <= 0 {
 		threshold = 99
 	}
+
+	var attempt proxyAttempt
 	if blocked, info := quota.IsBlocked(provider.ID, float64(threshold)); blocked {
-		windowName := "区间"
-		if info.Window == "weekly" {
-			windowName = "本周"
+		if !hasFallback {
+			windowName := "区间"
+			if info.Window == "weekly" {
+				windowName = "本周"
+			}
+			c.JSON(http.StatusForbidden, gin.H{
+				"error": fmt.Sprintf("上游账户额度不足(%s窗口已用 %.1f%%)，将于 %s 后重置",
+					windowName, info.UsedPercent, info.ResetInHuman),
+				"window":       info.Window,
+				"used_percent": info.UsedPercent,
+				"reset_in_sec": info.ResetInSec,
+			})
+			return
 		}
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": fmt.Sprintf("上游账户额度不足(%s窗口已用 %.1f%%)，将于 %s 后重置",
-				windowName, info.UsedPercent, info.ResetInHuman),
-			"window":       info.Window,
-			"used_percent": info.UsedPercent,
-			"reset_in_sec": info.ResetInSec,
-		})
-		return
-	}
-
-	clientIP := c.ClientIP()
-
-	// 构建目标 URL
-	// 如果 BaseURL 已经是完整路径（包含 /v1/），只替换路径部分；否则拼接路径
-	targetURL := provider.BaseURL
-	if strings.Contains(targetURL, "/v1/") {
-		// BaseURL 包含 /v1/，可能是完整路径，需要替换掉后面的部分
-		idx := strings.Index(targetURL, "/v1/")
-		targetURL = targetURL[:idx] + c.Request.URL.Path
-		if c.Request.URL.RawQuery != "" {
-			targetURL += "?" + c.Request.URL.RawQuery
-		}
+		// 主 provider 已被本地额度门禁拦截 → 不再打主上游，直接使用兜底（仅一次）。
+		logger.Info("⚠️ 主 provider %s 触发额度门禁，直接切换兜底 → %s: %s",
+			provider.Name, fallbackProvider.Name, fallbackModel)
+		attempt = doProxyAttempt(c, bodyBytes, fallbackProvider, fallbackModel, isIncomingOpenAIFormat, requestID)
 	} else {
-		// BaseURL 不包含 /v1/，正常拼接
-		targetURL = strings.TrimSuffix(targetURL, "/") + c.Request.URL.Path
-		if c.Request.URL.RawQuery != "" {
-			targetURL += "?" + c.Request.URL.RawQuery
-		}
-	}
-	logger.Info("📡 代理转发 - Provider: %s, BaseURL: %s, Path: %s → Target: %s", provider.Name, provider.BaseURL, c.Request.URL.Path, targetURL)
+		attempt = doProxyAttempt(c, bodyBytes, provider, providerModel, isIncomingOpenAIFormat, requestID)
 
-	// 解析请求体以检查是否为流式请求，并替换模型参数
-	var requestBody map[string]interface{}
-	isStream := false
-	requestedModel = "unknown"
-	actualModel := providerModel
-	modifiedRequestBody := string(bodyBytes) // 用于历史记录的请求体
-
-	if len(bodyBytes) > 0 && json.Valid(bodyBytes) {
-		if err := json.Unmarshal(bodyBytes, &requestBody); err == nil {
-			// 检查是否为流式请求
-			if stream, ok := requestBody["stream"].(bool); ok && stream {
-				isStream = true
+		// 主目标不可用（网络错误/指定错误码）且配置了兜底 → 只切换一次。
+		needFallback := attempt.err != nil ||
+			(attempt.resp != nil && isFallbackStatus(attempt.resp.StatusCode))
+		if needFallback && hasFallback {
+			status := 0
+			if attempt.resp != nil {
+				status = attempt.resp.StatusCode
+				attempt.resp.Body.Close()
 			}
-
-			// 获取用户原始模型名（用于日志/历史）
-			if model, ok := requestBody["model"].(string); ok {
-				requestedModel = model
-				logger.Info("Original request model: %s", model)
-			}
-
-			// 使用映射解析出的 provider_model 替换请求中的模型
-			// actualModel 用于 cost 计算，requestedModel 保留用户原始输入（用于 history.user_model）
-			requestBody["model"] = providerModel
-			actualModel = providerModel
-			logger.Info("Replaced with provider model: %s", providerModel)
-
-			// 自动格式转换：如果请求格式与提供商格式不匹配，需要转换
-			if provider.IsOpenAIFormat && !isIncomingOpenAIFormat {
-				// 请求是 Anthropic 格式，但提供商是 OpenAI 格式，需要转换
-				logger.Info("Converting Anthropic request to OpenAI format")
-				requestBody = convertClaudeToOpenAI(requestBody)
-				targetURL = provider.ChatEndpointURL()
-			} else if !provider.IsOpenAIFormat && isIncomingOpenAIFormat {
-				// 请求是 OpenAI 格式，但提供商是 Anthropic 格式，需要转换
-				logger.Info("Converting OpenAI request to Anthropic format")
-				requestBody = convertOpenAIToClaudeRequest(requestBody)
-				targetURL = provider.ChatEndpointURL()
-			} else if provider.IsOpenAIFormat && isIncomingOpenAIFormat {
-				// 已经是 OpenAI 格式但提供商是 OpenAI 格式
-				targetURL = provider.ChatEndpointURL()
-			}
-			// else: 非 OpenAI 格式，保持原 targetURL
-
-			// GPT-6/5.6 等推理模型在 chat/completions 下不支持
-			// function tools + reasoning_effort 同时出现；带 tools 时强制关闭
-			// reasoning（Anthropic 侧 output_config.effort=none，OpenAI 侧
-			// reasoning_effort=none），否则 Claude Code 这类 agent 会 100% 被拒。
-			if applyToolReasoningCompat(requestBody, providerModel, provider.IsOpenAIFormat) {
-				logger.Info("⚠️ 模型 %s 带 tools，已自动关闭 reasoning_effort 以兼容上游", providerModel)
-			}
-
-			// 重新序列化请求体
-			bodyBytes, _ = json.Marshal(requestBody)
-			modifiedRequestBody = string(bodyBytes) // 保存修改后的请求体用于历史记录
+			logger.Info("⚠️ 主模型不可用(provider=%s status=%d err=%v)，兜底切换一次 → %s: %s",
+				provider.Name, status, attempt.err, fallbackProvider.Name, fallbackModel)
+			attempt = doProxyAttempt(c, bodyBytes, fallbackProvider, fallbackModel, isIncomingOpenAIFormat, requestID)
 		}
 	}
 
-	// 创建新请求
-	req, err := http.NewRequest(c.Request.Method, targetURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create request"})
-		return
-	}
-
-	// 复制请求头，但替换 API Key
-	for key, values := range c.Request.Header {
-		// 跳过客户端的网关凭证：Authorization 与 x-api-key 都可能是我们的 key，
-		// 绝不能原样透传给上游，否则会把网关密钥泄露给服务商。
-		if strings.EqualFold(key, "Authorization") || strings.EqualFold(key, "X-Api-Key") {
-			continue
-		}
-		for _, value := range values {
-			req.Header.Add(key, value)
-		}
-	}
-
-	// 设置正确的 API Key
-	req.Header.Set("Authorization", "Bearer "+provider.APIKey)
-	req.Header.Set("Content-Type", "application/json")
-	// 把网关的 request id 透传给上游（AI-MANA 代理会写入审计并原样返回），
-	// 便于在 switchai 日志与上游 /admin 之间用同一个 ID 排查路由。
-	req.Header.Set("x-request-id", requestID)
-
-	// 发送请求，带重试机制
-	resp, finalAttempt, err := doRequestWithRetry(req, bodyBytes, provider, 3)
-	if err != nil {
-		logger.Error("❌ Proxy error after retries: %v", err)
+	if attempt.err != nil {
+		logger.Error("❌ Proxy error after retries: %v", attempt.err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "Failed to proxy request after retries"})
 		return
 	}
+	resp := attempt.resp
 	defer resp.Body.Close()
 
-	retryCount := finalAttempt - 1
+	// 兜底生效时，后续响应处理与历史统计使用实际生效的 provider/model。
+	provider = attempt.provider
+	providerModel = attempt.providerModel
+	actualModel := providerModel
+	modifiedRequestBody := attempt.modifiedRequestBody
+	retryCount := attempt.retryCount
 
 	logger.Info("📥 收到目标服务器响应 - Status: %d, Content-Type: %s, Content-Encoding: %s",
 		resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"))

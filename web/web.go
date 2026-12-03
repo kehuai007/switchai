@@ -1161,6 +1161,27 @@ func getKeyMappings(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"mappings": mappings})
 }
 
+// validateKeyMappingInput 校验映射主字段与兜底字段，返回错误文案（空表示通过）。
+// 兜底由 fallback_enabled 控制：勾选时必须同时配置 provider 与 model；
+// 未勾选时不生效，允许留空（也允许保留旧值方便下次勾选）。
+func validateKeyMappingInput(m *config.ModelMapping) string {
+	if m.UserModel == "" || m.ProviderID == "" || m.ProviderModel == "" {
+		return "required field missing"
+	}
+	if config.GetConfig().GetProviderByID(m.ProviderID) == nil {
+		return "provider not found"
+	}
+	if m.FallbackEnabled {
+		if m.FallbackProviderID == "" || m.FallbackProviderModel == "" {
+			return "fallback provider and model are required when fallback enabled"
+		}
+		if config.GetConfig().GetProviderByID(m.FallbackProviderID) == nil {
+			return "fallback provider not found"
+		}
+	}
+	return ""
+}
+
 // addKeyMapping 为指定密钥添加模型映射
 func addKeyMapping(c *gin.Context) {
 	keyID := c.Param("id")
@@ -1169,12 +1190,8 @@ func addKeyMapping(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if m.UserModel == "" || m.ProviderID == "" || m.ProviderModel == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "required field missing"})
-		return
-	}
-	if config.GetConfig().GetProviderByID(m.ProviderID) == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "provider not found"})
+	if msg := validateKeyMappingInput(&m); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
 
@@ -1201,12 +1218,8 @@ func updateKeyMapping(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if m.UserModel == "" || m.ProviderID == "" || m.ProviderModel == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "required field missing"})
-		return
-	}
-	if config.GetConfig().GetProviderByID(m.ProviderID) == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "provider not found"})
+	if msg := validateKeyMappingInput(&m); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
 

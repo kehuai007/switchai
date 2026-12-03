@@ -590,13 +590,15 @@
                 </div>
                 <div style="border-top: 1px solid #e2e8f0; padding-top: 15px; margin-top: 10px;">
                     <h4 style="margin-bottom: 10px; color: #4a5568;">模型映射</h4>
-                    <p style="font-size: 12px; color: #666; margin-bottom: 10px;">为每个用户侧模型名指定目标 provider 和实际模型名。</p>
+                    <p style="font-size: 12px; color: #666; margin-bottom: 10px;">为每个用户侧模型名指定目标 provider 和实际模型名。勾选「启用兜底」后，主模型不可用（额度/限流/鉴权/5xx）时，本次请求自动切换一次。</p>
                     <table id="mappingsTable" style="width: 100%; border-collapse: collapse;">
                         <thead>
                             <tr style="background: #f7fafc;">
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">用户模型名</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">API服务商</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">服务商模型</th>
+                                <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">兜底服务商</th>
+                                <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">兜底模型</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0; width: 80px;">状态</th>
                                 <th style="text-align: left; padding: 8px; border: 1px solid #e2e8f0;">操作</th>
                             </tr>
@@ -1169,6 +1171,9 @@
             const userModelVal = existing ? existing.user_model : '';
             const providerIdVal = existing ? existing.provider_id : '';
             const providerModelVal = existing ? existing.provider_model : '';
+            const fallbackEnabledVal = existing ? !!existing.fallback_enabled : false;
+            const fallbackProviderVal = existing ? (existing.fallback_provider_id || '') : '';
+            const fallbackModelVal = existing ? (existing.fallback_provider_model || '') : '';
 
             tr.innerHTML = `
                 <td style="padding: 6px; border: 1px solid #e2e8f0;">
@@ -1185,6 +1190,21 @@
                         ${renderProviderModelOptions(providerIdVal, providerModelVal)}
                     </select>
                 </td>
+                <td style="padding: 6px; border: 1px solid #e2e8f0;">
+                    <label style="display: flex; align-items: center; gap: 4px; font-size: 11px; color: #666; margin-bottom: 4px; cursor: pointer;">
+                        <input type="checkbox" class="mapping-fallback-enabled" style="width: auto; cursor: pointer;" ${fallbackEnabledVal ? 'checked' : ''}> 启用兜底
+                    </label>
+                    <select class="mapping-fallback-provider" style="width: 100%; padding: 6px;">
+                        <option value="">-- 无 --</option>
+                        ${providers.map(p => `<option value="${p.id}" ${p.id === fallbackProviderVal ? 'selected' : ''}>${p.name}</option>`).join('')}
+                    </select>
+                </td>
+                <td style="padding: 6px; border: 1px solid #e2e8f0;">
+                    <select class="mapping-fallback-model" style="width: 100%; padding: 6px;">
+                        ${renderProviderModelOptions(fallbackProviderVal, fallbackModelVal)}
+                    </select>
+                    <button type="button" class="btn-danger" style="margin-top: 4px; font-size: 11px; padding: 3px 8px;" onclick="clearMappingFallback(this.closest('tr'))">清空兜底</button>
+                </td>
                 <td class="mapping-status" style="padding: 6px; border: 1px solid #e2e8f0; font-size: 11px; color: #666;"></td>
                 <td style="padding: 6px; border: 1px solid #e2e8f0;">
                     <button type="button" class="btn-danger" onclick="deleteMappingRow(this.closest('tr'))">删除</button>
@@ -1194,7 +1214,18 @@
             const userModelInput = tr.querySelector('.mapping-user-model');
             const providerSelect = tr.querySelector('.mapping-provider-id');
             const modelSelect = tr.querySelector('.mapping-provider-model');
+            const fallbackEnabledInput = tr.querySelector('.mapping-fallback-enabled');
+            const fallbackProviderSelect = tr.querySelector('.mapping-fallback-provider');
+            const fallbackModelSelect = tr.querySelector('.mapping-fallback-model');
             const statusCell = tr.querySelector('.mapping-status');
+
+            // 兜底开关关闭时禁用兜底两列（保留已填值，方便下次勾选）
+            function syncFallbackEnabledUI() {
+                const on = fallbackEnabledInput.checked;
+                fallbackProviderSelect.disabled = !on;
+                fallbackModelSelect.disabled = !on;
+            }
+            syncFallbackEnabledUI();
 
             // 清除高亮
             tr.addEventListener('mouseenter', () => { tr.style.background = ''; });
@@ -1208,6 +1239,9 @@
                 const userModel = userModelInput.value.trim();
                 const providerId = providerSelect.value;
                 const providerModel = modelSelect.value;
+                const fallbackEnabled = fallbackEnabledInput.checked;
+                const fallbackProviderId = fallbackProviderSelect.value;
+                const fallbackProviderModel = fallbackModelSelect.value;
 
                 // 必填字段未填则给出明确提示，不静默吞掉
                 if (!userModel || !providerId || !providerModel) {
@@ -1218,8 +1252,21 @@
                     showStatus('✗ 需填写: ' + missing.join(' / '), '#c53030');
                     return;
                 }
+                if (fallbackEnabled && (!fallbackProviderId || !fallbackProviderModel)) {
+                    showStatus('✗ 兜底需选择服务商和模型（或取消勾选）', '#c53030');
+                    return;
+                }
 
                 showStatus('保存中...', '#666');
+
+                const payload = {
+                    user_model: userModel,
+                    provider_id: providerId,
+                    provider_model: providerModel,
+                    fallback_enabled: fallbackEnabled,
+                    fallback_provider_id: fallbackProviderId,
+                    fallback_provider_model: fallbackProviderModel,
+                };
 
                 try {
                     if (tr.dataset.id) {
@@ -1227,11 +1274,11 @@
                         const res = await fetch(`/api/server-keys/${keyId}/mappings/${tr.dataset.id}`, {
                             method: 'PUT',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ user_model: userModel, provider_id: providerId, provider_model: providerModel }),
+                            body: JSON.stringify(payload),
                         });
                         if (res.ok) {
                             showStatus('✓ 已保存', '#38a169');
-                            syncLocalMapping(tr.dataset.id, userModel, providerId, providerModel);
+                            syncLocalMapping(tr.dataset.id, userModel, providerId, providerModel, fallbackEnabled, fallbackProviderId, fallbackProviderModel);
                             setTimeout(() => { if (statusCell.textContent.includes('已保存')) showStatus('', '#666'); }, 1500);
                         } else {
                             const err = await res.json().catch(() => ({}));
@@ -1242,13 +1289,13 @@
                         const res = await fetch(`/api/server-keys/${keyId}/mappings`, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ user_model: userModel, provider_id: providerId, provider_model: providerModel }),
+                            body: JSON.stringify(payload),
                         });
                         if (res.ok) {
                             const created = await res.json();
                             tr.dataset.id = created.id; // 标记为已保存，下次修改会 PUT
                             showStatus('✓ 已保存', '#38a169');
-                            syncLocalMapping(created.id, userModel, providerId, providerModel);
+                            syncLocalMapping(created.id, userModel, providerId, providerModel, fallbackEnabled, fallbackProviderId, fallbackProviderModel);
                             setTimeout(() => { if (statusCell.textContent.includes('已保存')) showStatus('', '#666'); }, 1500);
                         } else {
                             const err = await res.json().catch(() => ({}));
@@ -1261,6 +1308,19 @@
             }
 
             userModelInput.addEventListener('blur', autoSave);
+            fallbackEnabledInput.addEventListener('change', function() {
+                syncFallbackEnabledUI();
+                autoSave();
+            });
+            fallbackProviderSelect.addEventListener('change', function() {
+                fallbackModelSelect.innerHTML = renderProviderModelOptions(this.value, '');
+                if (!fallbackModelSelect.value) {
+                    const firstModel = Array.from(fallbackModelSelect.options).find(o => o.value);
+                    if (firstModel) fallbackModelSelect.value = firstModel.value;
+                }
+                autoSave();
+            });
+            fallbackModelSelect.addEventListener('change', autoSave);
             providerSelect.addEventListener('change', function() {
                 modelSelect.innerHTML = renderProviderModelOptions(this.value, '');
                 // 选择供应商后模型下拉只是列出了选项，浏览器不会触发它的 change，
@@ -1283,6 +1343,7 @@
                 autoSave();
             });
 
+            tr._autoSave = autoSave;
             tbody.appendChild(tr);
 
             // 新建行直接聚焦到用户模型输入框
@@ -1291,9 +1352,23 @@
             }
         }
 
+        // clearMappingFallback 清空该行的兜底配置（关闭开关 + 清空两列）并立即保存。
+        function clearMappingFallback(tr) {
+            const enabled = tr.querySelector('.mapping-fallback-enabled');
+            const providerSel = tr.querySelector('.mapping-fallback-provider');
+            const modelSel = tr.querySelector('.mapping-fallback-model');
+            if (!enabled || !providerSel || !modelSel) return;
+            enabled.checked = false;
+            providerSel.value = '';
+            modelSel.innerHTML = renderProviderModelOptions('', '');
+            providerSel.disabled = true;
+            modelSel.disabled = true;
+            if (typeof tr._autoSave === 'function') tr._autoSave();
+        }
+
         // syncLocalMapping 把当前会话内的 serverKeys 对应 mapping 同步成最新值，
         // 避免关闭弹窗再打开、或马上点"测试"时仍读到旧数据。
-        function syncLocalMapping(mappingID, userModel, providerID, providerModel) {
+        function syncLocalMapping(mappingID, userModel, providerID, providerModel, fallbackEnabled, fallbackProviderID, fallbackProviderModel) {
             const keyId = document.getElementById('editKeyId').value;
             const k = serverKeys.find(x => x.id === keyId);
             if (!k) return;
@@ -1302,6 +1377,9 @@
                 m.user_model = userModel;
                 m.provider_id = providerID;
                 m.provider_model = providerModel;
+                m.fallback_enabled = !!fallbackEnabled;
+                m.fallback_provider_id = fallbackProviderID || '';
+                m.fallback_provider_model = fallbackProviderModel || '';
             }
             populateTestModelDropdown();
         }

@@ -604,3 +604,202 @@ func TestProxy_XAPIKeyAuth(t *testing.T) {
 		t.Errorf("upstream received client x-api-key = %q; gateway key must not be forwarded", gotXAPIKey)
 	}
 }
+
+// fallbackUpstream 记录命中次数、收到的模型名与 Authorization，用于兜底测试断言。
+type fallbackUpstream struct {
+	server *httptest.Server
+	hits   int
+	model  string
+	auth   string
+}
+
+func newFallbackUpstream(t *testing.T, status int, body string) *fallbackUpstream {
+	t.Helper()
+	u := &fallbackUpstream{}
+	u.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u.hits++
+		raw, _ := io.ReadAll(r.Body)
+		var payload struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(raw, &payload)
+		u.model = payload.Model
+		u.auth = r.Header.Get("Authorization")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(u.server.Close)
+	return u
+}
+
+// setupFallbackEnv 初始化主/兜底两个 provider 与一条可选的带兜底映射。
+func setupFallbackEnv(t *testing.T, primary, fallback *fallbackUpstream, enableFallback bool) (*config.Config, string) {
+	t.Helper()
+	cfg, rawKey := setupQuotaTestEnv(t)
+
+	if err := cfg.AddProvider(config.Provider{
+		ID: "p-primary", Name: "Primary", BaseURL: primary.server.URL, APIKey: "primary-key",
+		Model: "m", IsActive: true, CreatedAt: "2026-01-01T00:00:00Z", Order: 1, IsOpenAIFormat: true,
+	}); err != nil {
+		t.Fatalf("AddProvider primary: %v", err)
+	}
+	if err := cfg.AddProvider(config.Provider{
+		ID: "p-fallback", Name: "Fallback", BaseURL: fallback.server.URL, APIKey: "fallback-key",
+		Model: "m2", IsActive: true, CreatedAt: "2026-01-01T00:00:00Z", Order: 2, IsOpenAIFormat: true,
+	}); err != nil {
+		t.Fatalf("AddProvider fallback: %v", err)
+	}
+
+	keyID := findKeyIDByKey(cfg, rawKey)
+	m := config.ModelMapping{
+		UserModel: "alias-fb", ProviderID: "p-primary", ProviderModel: "m", CreatedAt: "2026-01-01T00:00:00Z",
+	}
+	if enableFallback {
+		m.FallbackEnabled = true
+		m.FallbackProviderID = "p-fallback"
+		m.FallbackProviderModel = "m2"
+	}
+	if _, err := cfg.AddMapping(keyID, m); err != nil {
+		t.Fatalf("AddMapping: %v", err)
+	}
+	return cfg, rawKey
+}
+
+// sendFallbackChatRequest 发送一个会命中 alias-fb 映射的普通（非流式）请求。
+func sendFallbackChatRequest(rawKey string) *httptest.ResponseRecorder {
+	body := `{"model":"alias-fb","messages":[{"role":"user","content":"hi"}],"stream":false}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+rawKey)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	newTestEngine().ServeHTTP(w, req)
+	return w
+}
+
+// TestProxy_FallbackOn429 主模型限流 → 兜底一次并返回兜底结果。
+func TestProxy_FallbackOn429(t *testing.T) {
+	primary := newFallbackUpstream(t, http.StatusTooManyRequests, `{"error":{"message":"quota exhausted"}}`)
+	fallback := newFallbackUpstream(t, http.StatusOK, `{"ok":true}`)
+	_, rawKey := setupFallbackEnv(t, primary, fallback, true)
+
+	w := sendFallbackChatRequest(rawKey)
+	if w.Code != http.StatusOK {
+		t.Fatalf("got status %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	if primary.hits != 1 || fallback.hits != 1 {
+		t.Errorf("hits primary=%d fallback=%d, want 1/1", primary.hits, fallback.hits)
+	}
+	if fallback.model != "m2" {
+		t.Errorf("fallback received model %q, want m2", fallback.model)
+	}
+	if fallback.auth != "Bearer fallback-key" {
+		t.Errorf("fallback auth = %q, want fallback provider key", fallback.auth)
+	}
+	if !strings.Contains(w.Body.String(), `"ok":true`) {
+		t.Errorf("body = %s, want fallback body", w.Body.String())
+	}
+}
+
+// TestProxy_NoFallbackOn400 请求本身错误（400）不应触发兜底。
+func TestProxy_NoFallbackOn400(t *testing.T) {
+	primary := newFallbackUpstream(t, http.StatusBadRequest, `{"error":"bad request"}`)
+	fallback := newFallbackUpstream(t, http.StatusOK, `{"ok":true}`)
+	_, rawKey := setupFallbackEnv(t, primary, fallback, true)
+
+	w := sendFallbackChatRequest(rawKey)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("got status %d, want 400 passthrough; body=%s", w.Code, w.Body.String())
+	}
+	if fallback.hits != 0 {
+		t.Errorf("fallback hits = %d, want 0 (400 must not fallback)", fallback.hits)
+	}
+}
+
+// TestProxy_PrimarySuccess_NoFallback 主模型正常时不调用兜底。
+func TestProxy_PrimarySuccess_NoFallback(t *testing.T) {
+	primary := newFallbackUpstream(t, http.StatusOK, `{"ok":"primary"}`)
+	fallback := newFallbackUpstream(t, http.StatusOK, `{"ok":"fallback"}`)
+	_, rawKey := setupFallbackEnv(t, primary, fallback, true)
+
+	w := sendFallbackChatRequest(rawKey)
+	if w.Code != http.StatusOK {
+		t.Fatalf("got status %d, want 200", w.Code)
+	}
+	if primary.hits != 1 || fallback.hits != 0 {
+		t.Errorf("hits primary=%d fallback=%d, want 1/0", primary.hits, fallback.hits)
+	}
+	if !strings.Contains(w.Body.String(), `"ok":"primary"`) {
+		t.Errorf("body = %s, want primary body", w.Body.String())
+	}
+}
+
+// TestProxy_FallbackAlsoFails_OnlyOnce 兜底只做一次：兜底失败直接返回兜底错误。
+func TestProxy_FallbackAlsoFails_OnlyOnce(t *testing.T) {
+	primary := newFallbackUpstream(t, http.StatusBadGateway, `{"error":"primary down"}`)
+	fallback := newFallbackUpstream(t, http.StatusServiceUnavailable, `{"error":"fallback down"}`)
+	_, rawKey := setupFallbackEnv(t, primary, fallback, true)
+
+	w := sendFallbackChatRequest(rawKey)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("got status %d, want 503 from fallback; body=%s", w.Code, w.Body.String())
+	}
+	if primary.hits != 1 || fallback.hits != 1 {
+		t.Errorf("hits primary=%d fallback=%d, want 1/1 (single fallback)", primary.hits, fallback.hits)
+	}
+	if !strings.Contains(w.Body.String(), `"fallback down"`) {
+		t.Errorf("body = %s, want fallback error body", w.Body.String())
+	}
+}
+
+// TestProxy_QuotaBlocked_UsesFallback 本地额度门禁拦截主 provider 时，直接走兜底。
+func TestProxy_QuotaBlocked_UsesFallback(t *testing.T) {
+	primary := newFallbackUpstream(t, http.StatusOK, `{"ok":"primary"}`)
+	fallback := newFallbackUpstream(t, http.StatusOK, `{"ok":"fallback"}`)
+	_, rawKey := setupFallbackEnv(t, primary, fallback, true)
+
+	quota.SetBlockEnabled("p-primary", true)
+	quota.SetSnapshotForTest("p-primary", &quota.Snapshot{
+		ProviderID: "p-primary",
+		Interval:   quota.IntervalWindow{Enabled: true, UsedPercent: 99.5},
+	})
+	defer quota.PurgeProvider("p-primary")
+
+	w := sendFallbackChatRequest(rawKey)
+	if w.Code != http.StatusOK {
+		t.Fatalf("got status %d, want 200 via fallback; body=%s", w.Code, w.Body.String())
+	}
+	if primary.hits != 0 {
+		t.Errorf("primary hits = %d, want 0 (quota gate should skip primary)", primary.hits)
+	}
+	if fallback.hits != 1 {
+		t.Errorf("fallback hits = %d, want 1", fallback.hits)
+	}
+}
+
+// TestProxy_FallbackDisabled_NotUsed 兜底开关未勾选时，即使配置了兜底目标也不生效。
+func TestProxy_FallbackDisabled_NotUsed(t *testing.T) {
+	primary := newFallbackUpstream(t, http.StatusTooManyRequests, `{"error":"rate limited"}`)
+	fallback := newFallbackUpstream(t, http.StatusOK, `{"ok":true}`)
+	cfg, rawKey := setupFallbackEnv(t, primary, fallback, true)
+
+	// 关闭开关但保留兜底字段
+	keyID := findKeyIDByKey(cfg, rawKey)
+	keys := cfg.GetServerKeys()
+	if len(keys) == 0 || len(keys[0].Mappings) == 0 {
+		t.Fatalf("mapping not seeded: %+v", keys)
+	}
+	if err := cfg.UpdateMapping(keyID, keys[0].Mappings[0].ID, config.ModelMapping{
+		UserModel: "alias-fb", ProviderID: "p-primary", ProviderModel: "m",
+		FallbackEnabled: false, FallbackProviderID: "p-fallback", FallbackProviderModel: "m2",
+	}); err != nil {
+		t.Fatalf("UpdateMapping: %v", err)
+	}
+
+	w := sendFallbackChatRequest(rawKey)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("got status %d, want 429 passthrough (fallback disabled); body=%s", w.Code, w.Body.String())
+	}
+	if fallback.hits != 0 {
+		t.Errorf("fallback hits = %d, want 0 when fallback disabled", fallback.hits)
+	}
+}

@@ -110,28 +110,35 @@ type ModelMapping struct {
 	UserModel     string `json:"user_model"`
 	ProviderID    string `json:"provider_id"`
 	ProviderModel string `json:"provider_model"`
-	CreatedAt     string `json:"created_at"`
+	// 兜底路由：主 provider/model 不可用时，本次请求改用兜底目标重试一次。
+	// FallbackEnabled 是总开关：只有勾选且 provider/model 都配置时才生效；
+	// 未勾选时即使留着兜底目标也不会启用（老数据默认 false，行为与升级前一致）。
+	// 仅影响请求路由，不修改本映射。
+	FallbackEnabled       bool   `json:"fallback_enabled"`
+	FallbackProviderID    string `json:"fallback_provider_id"`
+	FallbackProviderModel string `json:"fallback_provider_model"`
+	CreatedAt             string `json:"created_at"`
 }
 
 type ServerKey struct {
-	ID               string         `json:"id"`               // 密钥ID
-	Key              string         `json:"key"`              // 密钥值 sk-xxxx
-	Remark           string         `json:"remark"`           // 备注
-	IsEnabled        bool           `json:"is_enabled"`       // 是否启用
-	CreatedAt        string         `json:"created_at"`       // 创建时间
-	Order            int            `json:"order"`            // 排序序号
-	DailyReqLimit    int            `json:"daily_req_limit"`  // 每日请求次数限额 (0=不限)
-	TotalReqLimit    int            `json:"total_req_limit"`  // 总请求次数限额 (0=不限)
-	DailyCostLimit   float64        `json:"daily_cost_limit"` // 每日花费限额 (0=不限)
-	TotalCostLimit   float64        `json:"total_cost_limit"` // 总花费限额 (0=不限)
-	Mappings         []ModelMapping `json:"mappings"`
+	ID             string         `json:"id"`               // 密钥ID
+	Key            string         `json:"key"`              // 密钥值 sk-xxxx
+	Remark         string         `json:"remark"`           // 备注
+	IsEnabled      bool           `json:"is_enabled"`       // 是否启用
+	CreatedAt      string         `json:"created_at"`       // 创建时间
+	Order          int            `json:"order"`            // 排序序号
+	DailyReqLimit  int            `json:"daily_req_limit"`  // 每日请求次数限额 (0=不限)
+	TotalReqLimit  int            `json:"total_req_limit"`  // 总请求次数限额 (0=不限)
+	DailyCostLimit float64        `json:"daily_cost_limit"` // 每日花费限额 (0=不限)
+	TotalCostLimit float64        `json:"total_cost_limit"` // 总花费限额 (0=不限)
+	Mappings       []ModelMapping `json:"mappings"`
 }
 
 type Config struct {
 	Providers         []Provider          `json:"providers"`
-	ServerKeys        []ServerKey         `json:"server_keys"` // 服务器密钥列表
-	TOTPSecret        string              `json:"totp_secret"`  // TOTP 2FA 密钥
-	TOTPEnabled       bool                `json:"totp_enabled"` // 是否已启用 2FA
+	ServerKeys        []ServerKey         `json:"server_keys"`    // 服务器密钥列表
+	TOTPSecret        string              `json:"totp_secret"`    // TOTP 2FA 密钥
+	TOTPEnabled       bool                `json:"totp_enabled"`   // 是否已启用 2FA
 	SessionTokens     []SessionTokenEntry `json:"session_tokens"` // 多端登录的会话 token 列表
 	SkipAuth          bool                `json:"skip_auth"`      // 跳过认证（内网部署）
 	QuotaBlockEnabled map[string]bool     `json:"-"`              // provider_id -> 是否启用额度拦截；启动时从 DB 重建，O(1) 查询
@@ -250,6 +257,9 @@ func initDB() error {
 		user_model TEXT NOT NULL,
 		provider_id TEXT NOT NULL,
 		provider_model TEXT NOT NULL,
+		fallback_enabled INTEGER DEFAULT 0,
+		fallback_provider_id TEXT DEFAULT '',
+		fallback_provider_model TEXT DEFAULT '',
 		created_at TEXT NOT NULL,
 		UNIQUE(server_key_id, user_model),
 		FOREIGN KEY (server_key_id) REFERENCES server_keys(id) ON DELETE CASCADE
@@ -266,6 +276,11 @@ func initDB() error {
 	db.Exec("ALTER TABLE providers ADD COLUMN quota_block_enabled INTEGER DEFAULT 0")
 	// 迁移：添加 quota_block_threshold 列（如果不存在）；默认 99 与现有硬编码行为一致
 	db.Exec("ALTER TABLE providers ADD COLUMN quota_block_threshold INTEGER DEFAULT 99")
+	// 迁移：映射兜底字段（如果不存在）。fallback_enabled=0 表示不启用兜底，
+	// 老数据升级后默认关闭，路由行为与升级前完全一致。
+	db.Exec("ALTER TABLE model_mappings ADD COLUMN fallback_enabled INTEGER DEFAULT 0")
+	db.Exec("ALTER TABLE model_mappings ADD COLUMN fallback_provider_id TEXT DEFAULT ''")
+	db.Exec("ALTER TABLE model_mappings ADD COLUMN fallback_provider_model TEXT DEFAULT ''")
 
 	return nil
 }
@@ -618,6 +633,7 @@ func (c *Config) SetProviderQuotaBlockEnabled(id string, enabled bool) error {
 // SetProviderQuotaBlockThreshold 更新某个 provider 的拦截阈值（1..100）。
 //   - 同步更新内存中的 c.Providers[i].QuotaBlockThreshold（O(1)）；
 //   - 同步写入 DB 的 quota_block_threshold 列，重启后由 Load() 重建。
+//
 // 校验由 web 层 handler 负责（1 ≤ threshold ≤ 100），setter 仅做透传。
 func (c *Config) SetProviderQuotaBlockThreshold(id string, threshold int) error {
 	c.mu.Lock()
@@ -918,7 +934,7 @@ func (c *Config) LoadMappingsForKey(keyID string) []ModelMapping {
 
 // loadMappingsForKeyNoLock 是 LoadMappingsForKey 的无锁实现，调用前需持有 c.mu 读或写锁。
 func (c *Config) loadMappingsForKeyNoLock(keyID string) []ModelMapping {
-	rows, err := db.Query("SELECT id, server_key_id, user_model, provider_id, provider_model, created_at FROM model_mappings WHERE server_key_id = ? ORDER BY created_at", keyID)
+	rows, err := db.Query("SELECT id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_provider_id, fallback_provider_model, created_at FROM model_mappings WHERE server_key_id = ? ORDER BY created_at", keyID)
 	if err != nil {
 		return nil
 	}
@@ -927,7 +943,7 @@ func (c *Config) loadMappingsForKeyNoLock(keyID string) []ModelMapping {
 	var out []ModelMapping
 	for rows.Next() {
 		var m ModelMapping
-		if err := rows.Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.FallbackEnabled, &m.FallbackProviderID, &m.FallbackProviderModel, &m.CreatedAt); err != nil {
 			return out
 		}
 		out = append(out, m)
@@ -946,9 +962,9 @@ func (c *Config) GetMappingForRouting(keyID, userModel string) (*ModelMapping, *
 
 	var m ModelMapping
 	err := db.QueryRow(
-		"SELECT id, server_key_id, user_model, provider_id, provider_model, created_at FROM model_mappings WHERE server_key_id = ? AND user_model = ?",
+		"SELECT id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_provider_id, fallback_provider_model, created_at FROM model_mappings WHERE server_key_id = ? AND user_model = ?",
 		keyID, userModel,
-	).Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.CreatedAt)
+	).Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.FallbackEnabled, &m.FallbackProviderID, &m.FallbackProviderModel, &m.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil, fmt.Errorf("model %q not allowed for this key", userModel)
 	}
@@ -980,8 +996,8 @@ func (c *Config) AddMapping(keyID string, m ModelMapping) (ModelMapping, error) 
 	}
 
 	_, err := db.Exec(
-		"INSERT INTO model_mappings (id, server_key_id, user_model, provider_id, provider_model, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-		m.ID, m.ServerKeyID, m.UserModel, m.ProviderID, m.ProviderModel, m.CreatedAt,
+		"INSERT INTO model_mappings (id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_provider_id, fallback_provider_model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		m.ID, m.ServerKeyID, m.UserModel, m.ProviderID, m.ProviderModel, m.FallbackEnabled, m.FallbackProviderID, m.FallbackProviderModel, m.CreatedAt,
 	)
 	if err != nil {
 		return ModelMapping{}, err
@@ -999,8 +1015,8 @@ func (c *Config) UpdateMapping(keyID, mappingID string, m ModelMapping) error {
 	defer c.mu.Unlock()
 
 	res, err := db.Exec(
-		"UPDATE model_mappings SET user_model = ?, provider_id = ?, provider_model = ? WHERE id = ? AND server_key_id = ?",
-		m.UserModel, m.ProviderID, m.ProviderModel, mappingID, keyID,
+		"UPDATE model_mappings SET user_model = ?, provider_id = ?, provider_model = ?, fallback_enabled = ?, fallback_provider_id = ?, fallback_provider_model = ? WHERE id = ? AND server_key_id = ?",
+		m.UserModel, m.ProviderID, m.ProviderModel, m.FallbackEnabled, m.FallbackProviderID, m.FallbackProviderModel, mappingID, keyID,
 	)
 	if err != nil {
 		return err
@@ -1016,6 +1032,9 @@ func (c *Config) UpdateMapping(keyID, mappingID string, m ModelMapping) error {
 				c.ServerKeys[idx].Mappings[j].UserModel = m.UserModel
 				c.ServerKeys[idx].Mappings[j].ProviderID = m.ProviderID
 				c.ServerKeys[idx].Mappings[j].ProviderModel = m.ProviderModel
+				c.ServerKeys[idx].Mappings[j].FallbackEnabled = m.FallbackEnabled
+				c.ServerKeys[idx].Mappings[j].FallbackProviderID = m.FallbackProviderID
+				c.ServerKeys[idx].Mappings[j].FallbackProviderModel = m.FallbackProviderModel
 				break
 			}
 		}
