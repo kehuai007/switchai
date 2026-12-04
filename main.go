@@ -44,7 +44,14 @@ func main() {
 	uninstall := flag.Bool("uninstall", false, "Uninstall system service")
 	skipAuth := flag.Bool("skip", false, "Skip authentication (for internal network deployment)")
 	reset2FA := flag.Bool("reset", false, "Reset 2FA data and redirect to first-time binding")
+	printVersion := flag.Bool("version", false, "Print version information and exit")
 	flag.Parse()
+
+	// 构建脚本用 -version 校验 tag 是否被正确注入（不启动服务、不读写数据）。
+	if *printVersion {
+		fmt.Printf("switchai %s (commit %s)\n", update.VersionString, update.CurrentCommit)
+		return
+	}
 
 	// Set skip auth mode in config
 	if *skipAuth {

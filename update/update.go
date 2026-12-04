@@ -67,8 +67,10 @@ func InitWithCommit(major, minor, patch int, commit string) {
 	CurrentVersion = Version{Major: major, Minor: minor, Patch: patch}
 	VersionString = fmt.Sprintf("v%d.%d.%d", major, minor, patch)
 	CurrentCommit = commit
-	if len(CurrentCommit) > 7 {
-		CurrentCommit = CurrentCommit[:7] // 截取前7位（短 hash）
+	// 只截断完整的 git hash；"6359bed-dirty" 这类带后缀的短 hash 保持原样，
+	// 让构建信息能反映工作区有未提交改动。
+	if len(CurrentCommit) > 7 && !strings.Contains(CurrentCommit, "-") {
+		CurrentCommit = CurrentCommit[:7]
 	}
 }
 
