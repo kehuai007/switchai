@@ -196,6 +196,7 @@ func doRequestWithRetry(req *http.Request, bodyBytes []byte, provider *config.Pr
 	compatMaxTokensTried := false
 	compatCompletionTokensTried := false
 	compatReasoningToolsTried := false
+	compatThinkingHistoryTried := false
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		finalAttempt = attempt
@@ -258,6 +259,19 @@ func doRequestWithRetry(req *http.Request, bodyBytes []byte, provider *config.Pr
 				req.ContentLength = int64(len(patched))
 				compatReasoningToolsTried = true
 				logger.Info("⚠️ 上游不支持 function tools + reasoning_effort，已关闭 reasoning 重试 (尝试 %d/%d)", attempt, maxRetries)
+				continue
+			}
+		}
+
+		// A fallback provider can require thinking absent from another model's
+		// completed tool turns. Quote only complete text tool history; never
+		// fabricate thinking or disable the requested reasoning mode.
+		if !compatThinkingHistoryTried && attempt < maxRetries && isThinkingHistoryRejected(resp.StatusCode, respBody) {
+			if patched, ok := quoteForeignToolHistory(bodyBytes); ok {
+				bodyBytes = patched
+				req.ContentLength = int64(len(patched))
+				compatThinkingHistoryTried = true
+				logger.Info("上游要求缺失的历史 thinking，保留推理模式并引用完整工具历史重试 (尝试 %d/%d)", attempt, maxRetries)
 				continue
 			}
 		}
