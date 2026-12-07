@@ -104,6 +104,29 @@ CREATE TABLE IF NOT EXISTS provider_token_history (
 	request_count INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(provider_id, t_bucket)
 );
+
+CREATE TABLE IF NOT EXISTS model_stats (
+	model TEXT PRIMARY KEY,
+	input_tokens INTEGER DEFAULT 0,
+	output_tokens INTEGER DEFAULT 0,
+	cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+	total_tokens INTEGER DEFAULT 0,
+	request_count INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS model_hourly_stats (
+	model TEXT NOT NULL,
+	date  TEXT NOT NULL,
+	hour  INTEGER NOT NULL,
+	input_tokens INTEGER DEFAULT 0,
+	output_tokens INTEGER DEFAULT 0,
+	cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+	total_tokens INTEGER DEFAULT 0,
+	request_count INTEGER DEFAULT 0,
+	PRIMARY KEY (model, date, hour)
+);
 `
 
 // trimUsageRecordsToLimit 模拟 RecordUsage 中维持 1000 行上限的 DELETE，
@@ -760,5 +783,138 @@ func TestRecordUsage_AccumulatesProviderTokenHistory(t *testing.T) {
 	}
 	if in != 300 || out != 130 || tot != 430 || cnt != 2 {
 		t.Errorf("want 300/130/430/2 got %d/%d/%d/%d", in, out, tot, cnt)
+	}
+}
+
+// TestRecordUsage_AccumulatesModelStats 守护模型维度聚合：同一模型多次调用应累加，
+// 并写入 model_hourly_stats 的当天/当前小时桶。
+func TestRecordUsage_AccumulatesModelStats(t *testing.T) {
+	defer setupTestDB(t)()
+	t.Cleanup(withTestStats(t))
+
+	RecordUsage("p1", "P1", "m-a", "um", "g", "chat", 100, 50, 10, 5, 100, 50, "k1", "ip")
+	RecordUsage("p1", "P1", "m-a", "um", "g", "chat", 200, 80, 20, 10, 100, 50, "k1", "ip")
+	RecordUsage("p1", "P1", "m-b", "um", "g", "chat", 10, 5, 0, 0, 100, 50, "k1", "ip")
+
+	var in, out, cacheRead, cacheWrite, total, req int
+	if err := db.QueryRow(`SELECT input_tokens, output_tokens, cache_read_tokens,
+		cache_write_tokens, total_tokens, request_count FROM model_stats WHERE model = ?`, "m-a").
+		Scan(&in, &out, &cacheRead, &cacheWrite, &total, &req); err != nil {
+		t.Fatalf("scan model_stats: %v", err)
+	}
+	if in != 300 || out != 130 || cacheRead != 30 || cacheWrite != 15 || total != 475 || req != 2 {
+		t.Errorf("model_stats = %d/%d/%d/%d/%d/%d, want 300/130/30/15/475/2",
+			in, out, cacheRead, cacheWrite, total, req)
+	}
+
+	now := time.Now()
+	var hourlyReq int
+	if err := db.QueryRow(`SELECT request_count FROM model_hourly_stats
+		WHERE model = ? AND date = ? AND hour = ?`, "m-a", now.Format("2006-01-02"), now.Hour()).
+		Scan(&hourlyReq); err != nil {
+		t.Fatalf("scan model_hourly_stats: %v", err)
+	}
+	if hourlyReq != 2 {
+		t.Errorf("hourly request_count = %d, want 2", hourlyReq)
+	}
+
+	if err := db.QueryRow(`SELECT request_count FROM model_stats WHERE model = ?`, "m-b").Scan(&req); err != nil {
+		t.Fatalf("scan model_stats m-b: %v", err)
+	}
+	if req != 1 {
+		t.Errorf("m-b request_count = %d, want 1", req)
+	}
+}
+
+// TestGetModelUsageReport_7d 验证 7 天报告：总量/活跃天数/峰值日/排序/占比/补零。
+func TestGetModelUsageReport_7d(t *testing.T) {
+	defer setupTestDB(t)()
+
+	now := time.Now()
+	today := now.Format("2006-01-02")
+	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+
+	insert := func(model, date string, hour, in, out, cacheRead, cacheWrite, total, req int) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO model_hourly_stats
+			(model, date, hour, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, request_count)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			model, date, hour, in, out, cacheRead, cacheWrite, total, req); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	insert("model-x", yesterday, 10, 100, 0, 0, 0, 100, 1)
+	insert("model-x", today, 11, 200, 0, 100, 0, 300, 2) // 命中率 = 100/(200+100) = 1/3
+	insert("model-y", today, 12, 600, 0, 0, 0, 600, 3)
+
+	report, err := GetModelUsageReport("7d")
+	if err != nil {
+		t.Fatalf("GetModelUsageReport: %v", err)
+	}
+	if len(report.Models) != 2 {
+		t.Fatalf("models len = %d, want 2", len(report.Models))
+	}
+	if report.ModelOrder[0] != "model-y" || report.ModelOrder[1] != "model-x" {
+		t.Errorf("model order = %v, want [model-y model-x]", report.ModelOrder)
+	}
+	if report.Models[0].TotalTokens != 600 || report.Models[1].TotalTokens != 400 {
+		t.Errorf("totals = %d/%d, want 600/400", report.Models[0].TotalTokens, report.Models[1].TotalTokens)
+	}
+	if diff := report.Models[0].Share - 0.6; diff > 1e-9 || diff < -1e-9 {
+		t.Errorf("model-y share = %v, want 0.6", report.Models[0].Share)
+	}
+	// cache hit = cacheRead / (input + cacheRead + cacheWrite) = 100 / 400
+	if diff := report.Models[1].CacheHitRate - 0.25; diff > 1e-9 || diff < -1e-9 {
+		t.Errorf("model-x cache hit = %v, want 0.25", report.Models[1].CacheHitRate)
+	}
+	s := report.Summary
+	if s.TotalTokens != 1000 || s.RequestCount != 6 || s.ActiveDays != 2 {
+		t.Errorf("summary = total %d req %d active %d, want 1000/6/2", s.TotalTokens, s.RequestCount, s.ActiveDays)
+	}
+	if s.PeakDate != today || s.PeakTokens != 900 {
+		t.Errorf("peak = %s/%d, want %s/900", s.PeakDate, s.PeakTokens, today)
+	}
+	if diff := s.AvgTokens - 1000.0/7.0; diff > 1e-9 || diff < -1e-9 {
+		t.Errorf("avg = %v, want %v", s.AvgTokens, 1000.0/7.0)
+	}
+	if len(report.Buckets) != 7 {
+		t.Fatalf("buckets len = %d, want 7", len(report.Buckets))
+	}
+	last := report.Buckets[len(report.Buckets)-1]
+	if last.Date != today || last.Values["model-x"] != 300 || last.Values["model-y"] != 600 {
+		t.Errorf("last bucket = %+v", last)
+	}
+	if report.Buckets[0].Values == nil {
+		t.Errorf("empty bucket values is nil, want {}")
+	}
+}
+
+// TestGetModelUsageReport_1d 验证当日报告按小时分桶（24 个桶）。
+func TestGetModelUsageReport_1d(t *testing.T) {
+	defer setupTestDB(t)()
+
+	now := time.Now()
+	today := now.Format("2006-01-02")
+	if _, err := db.Exec(`INSERT INTO model_hourly_stats
+		(model, date, hour, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, request_count)
+		VALUES ('m1', ?, 3, 10, 5, 0, 0, 15, 1), ('m1', ?, 5, 20, 10, 0, 0, 30, 1)`, today, today); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	report, err := GetModelUsageReport("1d")
+	if err != nil {
+		t.Fatalf("GetModelUsageReport: %v", err)
+	}
+	if len(report.Buckets) != 24 {
+		t.Fatalf("buckets len = %d, want 24", len(report.Buckets))
+	}
+	if report.Buckets[3].Values["m1"] != 15 || report.Buckets[5].Values["m1"] != 30 {
+		t.Errorf("hour buckets wrong: hour3=%v hour5=%v", report.Buckets[3].Values, report.Buckets[5].Values)
+	}
+	if report.Summary.ActiveDays != 1 || report.Summary.TotalTokens != 45 {
+		t.Errorf("summary = active %d total %d, want 1/45", report.Summary.ActiveDays, report.Summary.TotalTokens)
+	}
+	if _, err := GetModelUsageReport("bad-range"); err == nil {
+		t.Errorf("invalid range should return error")
 	}
 }

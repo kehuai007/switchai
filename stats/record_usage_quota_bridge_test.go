@@ -105,6 +105,27 @@ CREATE TABLE IF NOT EXISTS provider_token_history (
 	request_count INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(provider_id, t_bucket)
 );
+CREATE TABLE IF NOT EXISTS model_stats (
+	model TEXT PRIMARY KEY,
+	input_tokens INTEGER DEFAULT 0,
+	output_tokens INTEGER DEFAULT 0,
+	cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+	total_tokens INTEGER DEFAULT 0,
+	request_count INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS model_hourly_stats (
+	model TEXT NOT NULL,
+	date  TEXT NOT NULL,
+	hour  INTEGER NOT NULL,
+	input_tokens INTEGER DEFAULT 0,
+	output_tokens INTEGER DEFAULT 0,
+	cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+	total_tokens INTEGER DEFAULT 0,
+	request_count INTEGER DEFAULT 0,
+	PRIMARY KEY (model, date, hour)
+);
 `
 
 // TestQueryTokenHistory_FindsStatsWriteAtProductionScale is the

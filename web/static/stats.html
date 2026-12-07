@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SwitchAI - 使用统计</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f5f5; padding: 20px; color: #333; }
+        .container { width: 100%; max-width: 1400px; margin: 0 auto; }
+        .page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 24px; flex-wrap: wrap; }
+        .page-header h1 { color: #333; font-size: 24px; }
+        .nav-links { display: flex; align-items: center; gap: 16px; }
+        .nav-links a { font-size: 14px; color: #667eea; text-decoration: none; }
+        .nav-links a:hover { text-decoration: underline; }
+        .card { background: #fff; border-radius: 10px; padding: 20px; margin-bottom: 20px; box-shadow: 0 2px 4px rgba(0,0,0,0.06); }
+        .range-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 20px; flex-wrap: wrap; }
+        .range-tabs { display: inline-flex; background: #edf2f7; border-radius: 8px; padding: 3px; }
+        .range-tab { border: none; background: transparent; color: #4a5568; padding: 8px 18px; border-radius: 6px; cursor: pointer; font-size: 14px; transition: all .2s; }
+        .range-tab.active { background: #fff; color: #333; font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,0.12); }
+        .range-hint { font-size: 12px; color: #999; margin-left: 6px; }
+        .stat-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 20px; }
+        .stat-card { background: #fff; border: 1px solid #edf2f7; border-radius: 10px; padding: 18px 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+        .stat-card .label { font-size: 13px; color: #718096; margin-bottom: 8px; }
+        .stat-card .value { font-size: 30px; font-weight: 700; color: #1a202c; line-height: 1.15; }
+        .stat-card .sub { font-size: 12px; color: #a0aec0; margin-top: 6px; }
+        .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; flex-wrap: wrap; }
+        .section-head h2 { font-size: 17px; color: #2d3748; }
+        .section-head .desc { font-size: 12px; color: #a0aec0; }
+        #modelChart { width: 100%; height: 420px; }
+        .empty-tip { display: none; text-align: center; color: #a0aec0; padding: 80px 0; font-size: 14px; }
+        table { width: 100%; border-collapse: collapse; }
+        th { text-align: left; font-size: 12px; color: #718096; font-weight: 600; padding: 10px 12px; border-bottom: 1px solid #e2e8f0; white-space: nowrap; }
+        td { padding: 12px; border-bottom: 1px solid #f0f4f8; font-size: 13px; color: #2d3748; }
+        tr:last-child td { border-bottom: none; }
+        td.num { text-align: right; font-variant-numeric: tabular-nums; }
+        .model-name { font-weight: 600; word-break: break-all; }
+        .share-wrap { display: flex; align-items: center; gap: 8px; min-width: 140px; }
+        .share-bar { flex: 1; height: 6px; background: #edf2f7; border-radius: 3px; overflow: hidden; }
+        .share-fill { height: 100%; background: #667eea; border-radius: 3px; }
+        .share-text { font-size: 12px; color: #718096; min-width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
+        .foot-note { font-size: 12px; color: #a0aec0; line-height: 1.7; }
+        @media (max-width: 720px) {
+            .stat-card .value { font-size: 24px; }
+            #modelChart { height: 320px; }
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="page-header">
+        <h1>📈 使用统计</h1>
+        <div class="nav-links">
+            <a id="appVersion" href="https://github.com/kehuai007/switchai" target="_blank">v1.1.7</a>
+            <a href="/log.html">Token Stats</a>
+            <a href="/">← 返回首页</a>
+        </div>
+    </div>
+
+    <div class="range-bar">
+        <div class="range-tabs">
+            <button class="range-tab" data-range="1d">当日</button>
+            <button class="range-tab active" data-range="7d">近 7 天</button>
+            <button class="range-tab" data-range="30d">近 30 天</button>
+        </div>
+        <span class="range-hint" id="rangeHint">按天统计 · UTC+8</span>
+    </div>
+
+    <div class="stat-cards">
+        <div class="stat-card">
+            <div class="label">总 Token</div>
+            <div class="value" id="cardTotal">0</div>
+            <div class="sub" id="cardTotalSub">请求 0 次</div>
+        </div>
+        <div class="stat-card">
+            <div class="label">日均 Token</div>
+            <div class="value" id="cardAvg">0</div>
+            <div class="sub" id="cardAvgSub">所选范围平均值</div>
+        </div>
+        <div class="stat-card">
+            <div class="label">Cache 命中率</div>
+            <div class="value" id="cardHit">0%</div>
+            <div class="sub">缓存读 / (输入 + 缓存读 + 缓存写)</div>
+        </div>
+        <div class="stat-card">
+            <div class="label">活跃天数</div>
+            <div class="value" id="cardActive">0</div>
+            <div class="sub" id="cardActiveSub">峰值日 -</div>
+        </div>
+    </div>
+
+    <div class="card">
+        <div class="section-head">
+            <h2>模型用量趋势</h2>
+            <span class="desc" id="chartDesc">按天 · 按上游模型堆叠</span>
+        </div>
+        <div id="modelChart"></div>
+        <div class="empty-tip" id="emptyTip">所选时间范围内暂无用量数据</div>
+    </div>
+
+    <div class="card">
+        <div class="section-head">
+            <h2>模型明细</h2>
+            <span class="desc">按所选时间范围聚合，按 Token 降序</span>
+        </div>
+        <table>
+            <thead>
+                <tr>
+                    <th>模型</th>
+                    <th style="text-align:right;">总 Token</th>
+                    <th>占比</th>
+                    <th style="text-align:right;">请求数</th>
+                    <th style="text-align:right;">Cache 命中率</th>
+                </tr>
+            </thead>
+            <tbody id="modelTbody">
+                <tr><td colspan="5" style="text-align:center;color:#a0aec0;padding:30px;">加载中...</td></tr>
+            </tbody>
+        </table>
+    </div>
+
+    <div class="card">
+        <div class="foot-note">
+            统计说明：模型维度自本次升级起精确累计（保留 120 天）；升级前的历史仅能从最近 7 天、最多 1000 条请求明细回填，更早的模型明细无法还原。
+            时间按服务器本地时区划分（当前 UTC+8）。
+        </div>
+    </div>
+</div>
+
+<script src="static/vendor/echarts.min.js"></script>
+<script>
+    const PALETTE = ['#5B8FF9', '#F6903D', '#5AD8A6', '#F6699D', '#7B61FF', '#4ECDC4', '#FFB020', '#8D6E63',
+                     '#6DC8EC', '#E8684A', '#9270CA', '#269A99', '#FF9D4D', '#5D7092', '#BDD2FD'];
+
+    const state = { range: '7d', chart: null, data: null };
+
+    function fmt(n) {
+        n = Number(n) || 0;
+        if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+        if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+        if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+        return String(Math.round(n));
+    }
+
+    function fmtFull(n) {
+        return (Number(n) || 0).toLocaleString('en-US');
+    }
+
+    function pct(x) {
+        return ((Number(x) || 0) * 100).toFixed(1) + '%';
+    }
+
+    function escapeHtml(s) {
+        return String(s == null ? '' : s)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function rangeLabel(r) {
+        return r === '1d' ? '当日' : (r === '7d' ? '近 7 天' : '近 30 天');
+    }
+
+    function renderCards(data) {
+        const s = data.summary || {};
+        document.getElementById('cardTotal').textContent = fmt(s.total_tokens);
+        document.getElementById('cardTotal').title = fmtFull(s.total_tokens) + ' Token';
+        document.getElementById('cardTotalSub').textContent = '请求 ' + fmtFull(s.request_count) + ' 次';
+
+        document.getElementById('cardAvg').textContent = fmt(s.avg_tokens);
+        document.getElementById('cardAvg').title = fmtFull(Math.round(s.avg_tokens)) + ' Token';
+        document.getElementById('cardAvgSub').textContent = data.range === '1d' ? '当日总量' : ('按 ' + (s.days || 0) + ' 天平均');
+
+        document.getElementById('cardHit').textContent = pct(s.cache_hit_rate);
+
+        document.getElementById('cardActive').textContent = fmtFull(s.active_days) + ' 天';
+        const peak = s.peak_date ? (fmt(s.peak_tokens) + ' · ' + s.peak_date) : '-';
+        document.getElementById('cardActiveSub').textContent = '峰值日 ' + peak;
+
+        document.getElementById('chartDesc').textContent = data.range === '1d'
+            ? '按小时 · 按上游模型堆叠'
+            : '按天 · 按上游模型堆叠';
+        document.getElementById('rangeHint').textContent = data.range === '1d'
+            ? '按小时统计 · UTC+8'
+            : '按天统计 · UTC+8';
+    }
+
+    function renderChart(data) {
+        const el = document.getElementById('modelChart');
+        const emptyTip = document.getElementById('emptyTip');
+        const hasData = (data.summary.total_tokens || 0) > 0;
+        emptyTip.style.display = hasData ? 'none' : 'block';
+        el.style.display = hasData ? 'block' : 'none';
+        if (!hasData) {
+            if (state.chart) state.chart.clear();
+            return;
+        }
+
+        if (!state.chart) {
+            state.chart = echarts.init(el, null, { renderer: 'canvas' });
+            window.addEventListener('resize', () => state.chart && state.chart.resize());
+        }
+
+        const xLabels = data.buckets.map(b => b.label);
+        const series = data.model_order.map((model, idx) => ({
+            name: model,
+            type: 'bar',
+            stack: 'total',
+            barMaxWidth: 32,
+            emphasis: { focus: 'series' },
+            itemStyle: { borderRadius: [0, 0, 0, 0] },
+            data: data.buckets.map(b => b.values[model] || 0),
+        }));
+
+        state.chart.setOption({
+            color: PALETTE,
+            animationDuration: 300,
+            tooltip: {
+                trigger: 'axis',
+                axisPointer: { type: 'shadow' },
+                backgroundColor: 'rgba(33,33,33,0.92)',
+                borderWidth: 0,
+                textStyle: { color: '#fff', fontSize: 12 },
+                formatter: function (params) {
+                    if (!params || !params.length) return '';
+                    let total = 0;
+                    params.forEach(p => { total += p.value || 0; });
+                    let html = '<div style="font-weight:600;margin-bottom:6px;">' + params[0].axisValue + '</div>';
+                    html += '<div style="margin-bottom:4px;color:#cbd5e0;">合计 ' + fmt(total) + '</div>';
+                    params.slice().sort((a, b) => (b.value || 0) - (a.value || 0)).forEach(p => {
+                        if (!p.value) return;
+                        html += '<div style="display:flex;gap:8px;align-items:center;justify-content:space-between;min-width:180px;">'
+                            + '<span>' + p.marker + escapeHtml(p.seriesName) + '</span>'
+                            + '<b>' + fmt(p.value) + '</b></div>';
+                    });
+                    return html;
+                }
+            },
+            legend: { type: 'scroll', top: 0, left: 0, itemWidth: 12, itemHeight: 12, textStyle: { fontSize: 12 } },
+            grid: { left: 64, right: 20, top: 52, bottom: 34, containLabel: false },
+            xAxis: {
+                type: 'category',
+                data: xLabels,
+                axisLine: { lineStyle: { color: '#e2e8f0' } },
+                axisTick: { show: false },
+                axisLabel: { color: '#718096', fontSize: 11 }
+            },
+            yAxis: {
+                type: 'value',
+                splitLine: { lineStyle: { color: '#f0f4f8' } },
+                axisLabel: { color: '#718096', fontSize: 11, formatter: fmt }
+            },
+            series: series
+        }, true);
+    }
+
+    function renderTable(data) {
+        const tbody = document.getElementById('modelTbody');
+        if (!data.models || data.models.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#a0aec0;padding:30px;">暂无数据</td></tr>';
+            return;
+        }
+        tbody.innerHTML = data.models.map((m, i) => {
+            const color = PALETTE[i % PALETTE.length];
+            const share = Math.max(0, Math.min(1, m.share || 0));
+            return '<tr>'
+                + '<td><span class="model-name">' + escapeHtml(m.model) + '</span></td>'
+                + '<td class="num" title="' + fmtFull(m.total_tokens) + '">' + fmt(m.total_tokens) + '</td>'
+                + '<td><div class="share-wrap"><div class="share-bar"><div class="share-fill" style="width:' + (share * 100).toFixed(1) + '%;background:' + color + ';"></div></div><span class="share-text">' + pct(share) + '</span></div></td>'
+                + '<td class="num">' + fmtFull(m.request_count) + '</td>'
+                + '<td class="num">' + pct(m.cache_hit_rate) + '</td>'
+                + '</tr>';
+        }).join('');
+    }
+
+    async function load() {
+        const range = state.range;
+        try {
+            const res = await fetch('/api/stats/models?range=' + encodeURIComponent(range));
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                throw new Error(err.error || ('HTTP ' + res.status));
+            }
+            const data = await res.json();
+            state.data = data;
+            renderCards(data);
+            renderChart(data);
+            renderTable(data);
+        } catch (e) {
+            console.error('load model stats failed:', e);
+            document.getElementById('modelTbody').innerHTML =
+                '<tr><td colspan="5" style="text-align:center;color:#c53030;padding:30px;">加载失败：' + escapeHtml(e.message) + '</td></tr>';
+        }
+    }
+
+    document.querySelectorAll('.range-tab').forEach(btn => {
+        btn.addEventListener('click', () => {
+            document.querySelectorAll('.range-tab').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            state.range = btn.dataset.range;
+            load();
+        });
+    });
+
+    // 动态版本号
+    (async () => {
+        try {
+            const res = await fetch('/api/version');
+            if (!res.ok) return;
+            const data = await res.json();
+            const el = document.getElementById('appVersion');
+            if (el && data.version) el.textContent = data.version;
+        } catch (_) { /* ignore */ }
+    })();
+
+    load();
+</script>
+</body>
+</html>

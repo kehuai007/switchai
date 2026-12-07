@@ -89,6 +89,11 @@ func RegisterRoutes(r *gin.Engine) {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 	})
 
+	r.GET("/stats.html", func(c *gin.Context) {
+		data, _ := staticFiles.ReadFile("static/stats.html")
+		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
+	})
+
 	// Fallback for other static files if needed
 	r.StaticFS("/static", http.FS(staticFS))
 
@@ -133,6 +138,7 @@ func RegisterRoutes(r *gin.Engine) {
 		// 统计信息
 		api.GET("/stats", getStats)
 		api.GET("/stats/daily", getDailyStats)
+		api.GET("/stats/models", getModelStats)
 		api.POST("/stats/reset", resetStats)
 		api.POST("/stats/reset/:provider_id", resetProviderStats)
 
@@ -1108,6 +1114,17 @@ func getDailyStats(c *gin.Context) {
 		"today":         today,
 		"daily_history": dailyHistory,
 	})
+}
+
+// getModelStats 返回按上游模型聚合的用量报告（1d/7d/30d）。
+func getModelStats(c *gin.Context) {
+	rangeKey := c.DefaultQuery("range", "7d")
+	report, err := stats.GetModelUsageReport(rangeKey)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, report)
 }
 
 func resetStats(c *gin.Context) {

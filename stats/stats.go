@@ -152,6 +152,15 @@ func Init() {
 		logger.Error("Failed to cleanup old provider_token_history: %v", err)
 	}
 
+	// 模型统计保留 120 天（足够覆盖近 30 天页面，同时控制表体积）
+	modelCutoff := time.Now().AddDate(0, 0, -120).Format("2006-01-02")
+	if _, err := db.Exec(`DELETE FROM model_hourly_stats WHERE date < ?`, modelCutoff); err != nil {
+		logger.Error("Failed to cleanup old model_hourly_stats: %v", err)
+	}
+
+	// 首次升级：从最近的 usage_records 回填模型统计（最多 1000 条/7 天）。
+	backfillModelStats()
+
 	stats = &Stats{
 		clients:   make(map[*websocket.Conn]bool),
 		broadcast: make(chan UsageRecord, 100),
@@ -241,6 +250,32 @@ func initDB() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_pth_pid_t
 		ON provider_token_history(provider_id, t_bucket DESC);
+
+	-- 模型维度累计统计（按上游 provider_model 名聚合）
+	CREATE TABLE IF NOT EXISTS model_stats (
+		model TEXT PRIMARY KEY,
+		input_tokens INTEGER DEFAULT 0,
+		output_tokens INTEGER DEFAULT 0,
+		cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+		cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+		total_tokens INTEGER DEFAULT 0,
+		request_count INTEGER DEFAULT 0
+	);
+
+	-- 模型按「日期 + 小时」聚合：同时支撑当日按小时与近 N 天按天的趋势图
+	CREATE TABLE IF NOT EXISTS model_hourly_stats (
+		model TEXT NOT NULL,
+		date  TEXT NOT NULL,
+		hour  INTEGER NOT NULL,
+		input_tokens INTEGER DEFAULT 0,
+		output_tokens INTEGER DEFAULT 0,
+		cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+		cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+		total_tokens INTEGER DEFAULT 0,
+		request_count INTEGER DEFAULT 0,
+		PRIMARY KEY (model, date, hour)
+	);
+	CREATE INDEX IF NOT EXISTS idx_mhs_date ON model_hourly_stats(date);
 	`
 	_, err := db.Exec(schema)
 	if err != nil {
@@ -267,6 +302,51 @@ func initDB() error {
 		db.Exec(migration)
 	}
 	return nil
+}
+
+// backfillModelStats 在模型统计表为空时，用现有 usage_records 回填一次。
+// usage_records 只保留最近 1000 条/7 天，因此更早的历史无法还原。
+func backfillModelStats() {
+	if db == nil {
+		return
+	}
+	var modelRows int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM model_stats`).Scan(&modelRows); err != nil || modelRows > 0 {
+		return
+	}
+	var usageRows int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM usage_records`).Scan(&usageRows); err != nil || usageRows == 0 {
+		return
+	}
+
+	_, err := db.Exec(`
+		INSERT INTO model_stats (model, input_tokens, output_tokens,
+			cache_read_tokens, cache_write_tokens, total_tokens, request_count)
+		SELECT COALESCE(NULLIF(model, ''), 'unknown'),
+			COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+			COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
+			COALESCE(SUM(total_tokens), 0), COUNT(*)
+		FROM usage_records GROUP BY 1`)
+	if err != nil {
+		logger.Error("Failed to backfill model_stats: %v", err)
+		return
+	}
+
+	_, err = db.Exec(`
+		INSERT INTO model_hourly_stats (model, date, hour, input_tokens, output_tokens,
+			cache_read_tokens, cache_write_tokens, total_tokens, request_count)
+		SELECT COALESCE(NULLIF(model, ''), 'unknown'),
+			strftime('%Y-%m-%d', timestamp / 1000000000, 'unixepoch', 'localtime'),
+			CAST(strftime('%H', timestamp / 1000000000, 'unixepoch', 'localtime') AS INTEGER),
+			COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+			COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
+			COALESCE(SUM(total_tokens), 0), COUNT(*)
+		FROM usage_records GROUP BY 1, 2, 3`)
+	if err != nil {
+		logger.Error("Failed to backfill model_hourly_stats: %v", err)
+		return
+	}
+	logger.Info("✅ 已从 usage_records 回填模型维度统计（最近 %d 条）", usageRows)
 }
 
 // GetKeyTodayBuckets 返回指定 key 按桶切分的时间序列。
@@ -649,6 +729,49 @@ func RecordUsage(providerID, providerName, model, userModel, group, reqType stri
 		}
 	}
 
+	// 累加模型维度统计（上游模型名；空模型归入 unknown）
+	modelName := model
+	if modelName == "" {
+		modelName = "unknown"
+	}
+	now := time.Now()
+	dateKey := now.Format("2006-01-02")
+	hourKey := now.Hour()
+
+	_, err = tx.Exec(`
+		INSERT INTO model_stats (model, input_tokens, output_tokens,
+			cache_read_tokens, cache_write_tokens, total_tokens, request_count)
+		VALUES (?, ?, ?, ?, ?, ?, 1)
+		ON CONFLICT(model) DO UPDATE SET
+			input_tokens = input_tokens + excluded.input_tokens,
+			output_tokens = output_tokens + excluded.output_tokens,
+			cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+			cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+			total_tokens = total_tokens + excluded.total_tokens,
+			request_count = request_count + 1`,
+		modelName, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens)
+	if err != nil {
+		logger.Error("Failed to upsert model stats: %v", err)
+		return
+	}
+
+	_, err = tx.Exec(`
+		INSERT INTO model_hourly_stats (model, date, hour, input_tokens, output_tokens,
+			cache_read_tokens, cache_write_tokens, total_tokens, request_count)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+		ON CONFLICT(model, date, hour) DO UPDATE SET
+			input_tokens = input_tokens + excluded.input_tokens,
+			output_tokens = output_tokens + excluded.output_tokens,
+			cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+			cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+			total_tokens = total_tokens + excluded.total_tokens,
+			request_count = request_count + 1`,
+		modelName, dateKey, hourKey, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens)
+	if err != nil {
+		logger.Error("Failed to upsert model hourly stats: %v", err)
+		return
+	}
+
 	// 累加 provider_token_history（10s 桶）
 	tb := time.Now().UnixNano() / 1e10 * 10
 	_, err = tx.Exec(`
@@ -994,6 +1117,252 @@ func (s *Stats) GetDailyHistory() []DailyStats {
 	}
 
 	return result
+}
+
+// ModelUsage 是某个模型在所选时间范围内的用量汇总。
+type ModelUsage struct {
+	Model            string  `json:"model"`
+	InputTokens      int     `json:"input_tokens"`
+	OutputTokens     int     `json:"output_tokens"`
+	CacheReadTokens  int     `json:"cache_read_tokens"`
+	CacheWriteTokens int     `json:"cache_write_tokens"`
+	TotalTokens      int     `json:"total_tokens"`
+	RequestCount     int     `json:"request_count"`
+	CacheHitRate     float64 `json:"cache_hit_rate"`
+	Share            float64 `json:"share"`
+}
+
+// ModelUsageBucket 是趋势图的时间桶：当日模式按小时，7/30 天模式按天。
+type ModelUsageBucket struct {
+	Label  string         `json:"label"`
+	Date   string         `json:"date"`
+	Hour   int            `json:"hour"`   // -1 表示按天桶
+	Values map[string]int `json:"values"` // model -> total_tokens
+}
+
+// ModelUsageSummary 是统计页顶部卡片的数据。
+type ModelUsageSummary struct {
+	TotalTokens  int     `json:"total_tokens"`
+	AvgTokens    float64 `json:"avg_tokens"`
+	CacheHitRate float64 `json:"cache_hit_rate"`
+	ActiveDays   int     `json:"active_days"`
+	RequestCount int     `json:"request_count"`
+	PeakDate     string  `json:"peak_date"`
+	PeakTokens   int     `json:"peak_tokens"`
+	Days         int     `json:"days"`
+}
+
+// ModelUsageReport 是 /api/stats/models 的完整响应。
+type ModelUsageReport struct {
+	Range      string             `json:"range"`
+	Summary    ModelUsageSummary  `json:"summary"`
+	Models     []ModelUsage       `json:"models"`
+	Buckets    []ModelUsageBucket `json:"buckets"`
+	ModelOrder []string           `json:"model_order"`
+}
+
+// GetModelUsageReport 返回按上游模型名聚合的用量报告。
+// rangeKey: 1d（按小时）、7d / 30d（按天）。时间桶会自动补零。
+func GetModelUsageReport(rangeKey string) (*ModelUsageReport, error) {
+	if db == nil {
+		return nil, fmt.Errorf("stats db not initialized")
+	}
+
+	days := 7
+	hourly := false
+	switch rangeKey {
+	case "1d":
+		days, hourly = 1, true
+	case "7d":
+		days = 7
+	case "30d":
+		days = 30
+	default:
+		return nil, fmt.Errorf("invalid range: %s", rangeKey)
+	}
+
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	start := today.AddDate(0, 0, -(days - 1))
+	startDate := start.Format("2006-01-02")
+	endDate := today.Format("2006-01-02")
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if hourly {
+		rows, err = db.Query(`
+			SELECT date, hour, model,
+				COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+				COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
+				COALESCE(SUM(total_tokens), 0), COALESCE(SUM(request_count), 0)
+			FROM model_hourly_stats
+			WHERE date = ?
+			GROUP BY date, hour, model`, endDate)
+	} else {
+		rows, err = db.Query(`
+			SELECT date, 0 AS hour, model,
+				COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+				COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
+				COALESCE(SUM(total_tokens), 0), COALESCE(SUM(request_count), 0)
+			FROM model_hourly_stats
+			WHERE date >= ? AND date <= ?
+			GROUP BY date, model`, startDate, endDate)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type modelAgg struct {
+		input, output, cacheRead, cacheWrite, total, requests int
+	}
+	byModel := map[string]*modelAgg{}
+	dayTotals := map[string]int{}
+	activeDates := map[string]bool{}
+	bucketValues := map[string]map[string]int{} // label -> model -> tokens
+
+	var totalInput, totalOutput, totalCacheRead, totalCacheWrite, totalTokens, totalRequests int
+
+	for rows.Next() {
+		var (
+			date, model                                      string
+			hour, in, out, cacheRead, cacheWrite, total, req int
+		)
+		if err := rows.Scan(&date, &hour, &model, &in, &out, &cacheRead, &cacheWrite, &total, &req); err != nil {
+			return nil, err
+		}
+		if model == "" {
+			model = "unknown"
+		}
+		// 兼容历史数据里 total_tokens 未写入的情况
+		if total == 0 && in+out+cacheRead+cacheWrite > 0 {
+			total = in + out + cacheRead + cacheWrite
+		}
+
+		agg := byModel[model]
+		if agg == nil {
+			agg = &modelAgg{}
+			byModel[model] = agg
+		}
+		agg.input += in
+		agg.output += out
+		agg.cacheRead += cacheRead
+		agg.cacheWrite += cacheWrite
+		agg.total += total
+		agg.requests += req
+
+		totalInput += in
+		totalOutput += out
+		totalCacheRead += cacheRead
+		totalCacheWrite += cacheWrite
+		totalTokens += total
+		totalRequests += req
+
+		dayTotals[date] += total
+		if req > 0 {
+			activeDates[date] = true
+		}
+
+		label := date // 正常为 YYYY-MM-DD
+		if len(date) >= 10 {
+			label = date[5:] // MM-DD
+		}
+		if hourly {
+			label = fmt.Sprintf("%02d:00", hour)
+		}
+		if bucketValues[label] == nil {
+			bucketValues[label] = map[string]int{}
+		}
+		bucketValues[label][model] += total
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	models := make([]ModelUsage, 0, len(byModel))
+	for name, agg := range byModel {
+		mu := ModelUsage{
+			Model:            name,
+			InputTokens:      agg.input,
+			OutputTokens:     agg.output,
+			CacheReadTokens:  agg.cacheRead,
+			CacheWriteTokens: agg.cacheWrite,
+			TotalTokens:      agg.total,
+			RequestCount:     agg.requests,
+			CacheHitRate:     cacheHitRate(agg.input, agg.cacheRead, agg.cacheWrite),
+		}
+		if totalTokens > 0 {
+			mu.Share = float64(agg.total) / float64(totalTokens)
+		}
+		models = append(models, mu)
+	}
+	sort.Slice(models, func(i, j int) bool {
+		if models[i].TotalTokens != models[j].TotalTokens {
+			return models[i].TotalTokens > models[j].TotalTokens
+		}
+		return models[i].Model < models[j].Model
+	})
+
+	modelOrder := make([]string, len(models))
+	for i, m := range models {
+		modelOrder[i] = m.Model
+	}
+
+	buckets := make([]ModelUsageBucket, 0, days)
+	if hourly {
+		for h := 0; h < 24; h++ {
+			label := fmt.Sprintf("%02d:00", h)
+			values := bucketValues[label]
+			if values == nil {
+				values = map[string]int{}
+			}
+			buckets = append(buckets, ModelUsageBucket{Label: label, Date: endDate, Hour: h, Values: values})
+		}
+	} else {
+		for i := 0; i < days; i++ {
+			d := start.AddDate(0, 0, i)
+			dateStr := d.Format("2006-01-02")
+			label := dateStr[5:]
+			values := bucketValues[label]
+			if values == nil {
+				values = map[string]int{}
+			}
+			buckets = append(buckets, ModelUsageBucket{Label: label, Date: dateStr, Hour: -1, Values: values})
+		}
+	}
+
+	peakDate, peakTokens := "", 0
+	for date, tokens := range dayTotals {
+		if tokens > peakTokens || (tokens == peakTokens && date > peakDate) {
+			peakDate, peakTokens = date, tokens
+		}
+	}
+
+	report := &ModelUsageReport{
+		Range: rangeKey,
+		Summary: ModelUsageSummary{
+			TotalTokens:  totalTokens,
+			AvgTokens:    float64(totalTokens) / float64(days),
+			CacheHitRate: cacheHitRate(totalInput, totalCacheRead, totalCacheWrite),
+			ActiveDays:   len(activeDates),
+			RequestCount: totalRequests,
+			PeakDate:     peakDate,
+			PeakTokens:   peakTokens,
+			Days:         days,
+		},
+		Models:     models,
+		Buckets:    buckets,
+		ModelOrder: modelOrder,
+	}
+	if report.Models == nil {
+		report.Models = []ModelUsage{}
+	}
+	if report.ModelOrder == nil {
+		report.ModelOrder = []string{}
+	}
+	return report, nil
 }
 
 func emptySummary() map[string]interface{} {
