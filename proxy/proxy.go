@@ -581,6 +581,18 @@ func buildUpstreamRequest(c *gin.Context, originalBody []byte, provider *config.
 			}
 
 			bodyBytes, _ = json.Marshal(requestBody)
+			// Claude Code replays its original history on every turn. DeepSeek's
+			// thinking mode rejects completed tool turns from models that emitted
+			// no thinking. Normalize those turns before sending, so every new turn
+			// does not incur a 400 and a compatibility retry at the upstream proxy.
+			thinkingType := asString(asMap(requestBody["thinking"])["type"])
+			if !provider.IsOpenAIFormat && strings.HasPrefix(strings.ToLower(providerModel), "deepseek-") &&
+				(thinkingType == "enabled" || thinkingType == "adaptive") {
+				if patched, ok := quoteForeignToolHistory(bodyBytes); ok {
+					bodyBytes = patched
+					logger.Info("DeepSeek thinking 历史已在转发前兼容，保留推理模式与工具事实 request_id=%s", requestID)
+				}
+			}
 			modifiedRequestBody = string(bodyBytes)
 		}
 	}
@@ -756,8 +768,28 @@ func proxyHandler(c *gin.Context) {
 		logger.Info("⚠️ 主 provider %s 触发额度门禁，直接切换兜底 → %s: %s",
 			provider.Name, fallbackProvider.Name, fallbackModel)
 		attempt = doProxyAttempt(c, bodyBytes, fallbackProvider, fallbackModel, isIncomingOpenAIFormat, requestID)
+	} else if hasFallback && providerRateLimitBreaker.isOpen(provider.ID) {
+		// 主 provider 连续 429 触发熔断 → 冷却期内直接走兜底，不再请求主上游。
+		logger.Info("⚡ 供应商 %s 处于 429 熔断冷却期，直接使用兜底 → %s: %s",
+			provider.Name, fallbackProvider.Name, fallbackModel)
+		attempt = doProxyAttempt(c, bodyBytes, fallbackProvider, fallbackModel, isIncomingOpenAIFormat, requestID)
 	} else {
 		attempt = doProxyAttempt(c, bodyBytes, provider, providerModel, isIncomingOpenAIFormat, requestID)
+
+		// 记录主供应商的 429 连续次数：连续 3 次进入 1 分钟熔断；
+		// 其它结果（成功/非 429 错误/网络错误）会打断连续计数。
+		if attempt.err != nil {
+			providerRateLimitBreaker.recordNon429(provider.ID)
+		} else if attempt.resp != nil {
+			if attempt.resp.StatusCode == http.StatusTooManyRequests {
+				if opened := providerRateLimitBreaker.recordPrimary429(provider.ID); opened {
+					logger.Info("🔌 供应商 %s 连续 %d 次 429，进入 %s 熔断（期间直接走兜底）",
+						provider.Name, rateLimitBreakerThreshold, rateLimitBreakerCooldown)
+				}
+			} else {
+				providerRateLimitBreaker.recordNon429(provider.ID)
+			}
+		}
 
 		// 主目标不可用（网络错误/指定错误码）且配置了兜底 → 只切换一次。
 		needFallback := attempt.err != nil ||

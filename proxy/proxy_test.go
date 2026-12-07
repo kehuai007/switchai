@@ -635,6 +635,7 @@ func newFallbackUpstream(t *testing.T, status int, body string) *fallbackUpstrea
 // setupFallbackEnv 初始化主/兜底两个 provider 与一条可选的带兜底映射。
 func setupFallbackEnv(t *testing.T, primary, fallback *fallbackUpstream, enableFallback bool) (*config.Config, string) {
 	t.Helper()
+	providerRateLimitBreaker.reset()
 	cfg, rawKey := setupQuotaTestEnv(t)
 
 	if err := cfg.AddProvider(config.Provider{
@@ -801,5 +802,98 @@ func TestProxy_FallbackDisabled_NotUsed(t *testing.T) {
 	}
 	if fallback.hits != 0 {
 		t.Errorf("fallback hits = %d, want 0 when fallback disabled", fallback.hits)
+	}
+}
+
+// TestRateLimitBreaker_ThresholdAndCooldown 验证连续 429 计数、非 429 打断、冷却恢复。
+func TestRateLimitBreaker_ThresholdAndCooldown(t *testing.T) {
+	b := newRateLimitBreaker()
+	now := time.Unix(1000, 0)
+	b.now = func() time.Time { return now }
+
+	if b.isOpen("p1") {
+		t.Fatal("initial state should be closed")
+	}
+	b.recordPrimary429("p1")
+	b.recordPrimary429("p1")
+	if b.isOpen("p1") {
+		t.Fatal("should not open after 2 consecutive 429")
+	}
+
+	// 非 429 打断连续计数
+	b.recordNon429("p1")
+	b.recordPrimary429("p1")
+	b.recordPrimary429("p1")
+	if b.isOpen("p1") {
+		t.Fatal("counter should reset after non-429")
+	}
+
+	if !b.recordPrimary429("p1") {
+		t.Fatal("third consecutive 429 should open the breaker")
+	}
+	if !b.isOpen("p1") {
+		t.Fatal("breaker should be open")
+	}
+
+	// 冷却结束自动恢复，重新累计
+	now = now.Add(rateLimitBreakerCooldown + time.Second)
+	if b.isOpen("p1") {
+		t.Fatal("breaker should auto-close after cooldown")
+	}
+	b.recordPrimary429("p1")
+	if b.isOpen("p1") {
+		t.Fatal("counter must restart from zero after cooldown")
+	}
+}
+
+// TestProxy_429Breaker_SkipsPrimaryThenRecovers 验证熔断：
+// 前 3 次主 429 走兜底；冷却期内不再请求主；冷却结束后重新打主。
+func TestProxy_429Breaker_SkipsPrimaryThenRecovers(t *testing.T) {
+	providerRateLimitBreaker.reset()
+	oldCooldown := rateLimitBreakerCooldown
+	rateLimitBreakerCooldown = 150 * time.Millisecond
+	t.Cleanup(func() {
+		rateLimitBreakerCooldown = oldCooldown
+		providerRateLimitBreaker.reset()
+	})
+
+	primary := newFallbackUpstream(t, http.StatusTooManyRequests, `{"error":"rate limited"}`)
+	fallback := newFallbackUpstream(t, http.StatusOK, `{"ok":true}`)
+	_, rawKey := setupFallbackEnv(t, primary, fallback, true)
+
+	// 前 3 次：主 429 → 每次请求兜底
+	for i := 0; i < 3; i++ {
+		w := sendFallbackChatRequest(rawKey)
+		if w.Code != http.StatusOK {
+			t.Fatalf("request %d: got status %d, want 200; body=%s", i+1, w.Code, w.Body.String())
+		}
+	}
+	if primary.hits != 3 || fallback.hits != 3 {
+		t.Fatalf("after 3 requests: primary=%d fallback=%d, want 3/3", primary.hits, fallback.hits)
+	}
+
+	// 熔断期内：第 4 次直接兜底，不再请求主
+	w := sendFallbackChatRequest(rawKey)
+	if w.Code != http.StatusOK {
+		t.Fatalf("breaker-open request: got status %d, want 200", w.Code)
+	}
+	if primary.hits != 3 {
+		t.Errorf("primary hits = %d during cooldown, want 3 (should be skipped)", primary.hits)
+	}
+	if fallback.hits != 4 {
+		t.Errorf("fallback hits = %d, want 4", fallback.hits)
+	}
+
+	// 冷却结束：重新请求主（仍 429 → 本次请求兜底）
+	time.Sleep(220 * time.Millisecond)
+	w = sendFallbackChatRequest(rawKey)
+	if w.Code != http.StatusOK {
+		t.Fatalf("after cooldown: got status %d, want 200", w.Code)
+	}
+	if primary.hits != 4 {
+		t.Errorf("primary hits = %d after cooldown, want 4 (should retry primary)", primary.hits)
+	}
+	if fallback.hits != 5 {
+		t.Errorf("fallback hits = %d after cooldown, want 5", fallback.hits)
 	}
 }
