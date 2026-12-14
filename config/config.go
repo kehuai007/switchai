@@ -223,6 +223,12 @@ func Init() error {
 
 func initDB() error {
 	schema := `
+	CREATE TABLE IF NOT EXISTS login_attempts (
+	 ip TEXT PRIMARY KEY,
+	 failures INTEGER NOT NULL,
+	 expires_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS login_attempts_expiry ON login_attempts(expires_at);
 	CREATE TABLE IF NOT EXISTS config (
 		key TEXT PRIMARY KEY,
 		value TEXT

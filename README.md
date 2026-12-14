@@ -118,7 +118,11 @@ switchai-windows-amd64.exe -reset
 
 **首次启动**: 首次访问时，会显示 2FA 二维码，绑定 authenticator 应用后使用生成的 6 位验证码登录。若忘记密钥，使用 `-reset` 命令重置。
 
-**内网部署**: 使用 `-skip` 参数启动时，全程不需要密钥密码即可使用。
+**登录保护**　首次绑定二维码由 SwitchAI 本机生成。首次绑定和普通登录共用 IP 计数。同一 IP 连续输错 5 次会被禁止验证 30 分钟。在此期间，正确和错误的验证码均返回原有的 HTTP 401 和“验证码错误”，没有额外的错误码、重试提示或新会话。封禁期间提交不会延长时长。未达到 5 次时，成功验证或距离上次失败满 30 分钟会清零。计数和封禁保存在 `config.db` 中，重启后仍有效。
+
+默认按直接连接的 IP 计数。通过反向代理部署时，可设置 `SWITCHAI_TRUSTED_PROXIES` 指定可信的代理 IP 或 CIDR，多个值以逗号分隔。只在这些代理会正确设置客户端地址时启用。共享出口的客户端可能共用计数。
+
+**内网部署**　使用 `-skip` 启动会跳过管理页面和管理 API 的登录检查。验证码接口仍应用上述规则。模型 API 的服务器密钥验证保持不变。
 
 ## 服务安装
 
@@ -279,7 +283,7 @@ Authorization: Bearer <provider.APIKey>
 
 - `POST /api/login` - 使用 2FA 验证码登录
 - `POST /api/logout` - 登出当前设备
-- `POST /api/totp/setup` - 首次设置（生成密钥 + otpauth URL）
+- `POST /api/totp/setup` - 首次设置（生成密钥、otpauth URL 和本地二维码）
 - `POST /api/totp/verify` - 绑定 2FA
 - `GET  /api/totp/status` - 查询 2FA 启用状态
 

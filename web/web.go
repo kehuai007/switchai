@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"crypto/rand"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"io/fs"
 	"log"
 	"net/http"
+	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"switchai/config"
@@ -25,6 +29,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 )
 
@@ -68,6 +73,18 @@ func generateRandomString(length int) string {
 var staticFiles embed.FS
 
 func RegisterRoutes(r *gin.Engine) {
+	// Only use forwarding headers from explicitly configured reverse proxies.
+	var trusted []string
+	for _, entry := range strings.Split(os.Getenv("SWITCHAI_TRUSTED_PROXIES"), ",") {
+		if address := strings.TrimSpace(entry); address != "" {
+			trusted = append(trusted, address)
+		}
+	}
+	if err := r.SetTrustedProxies(trusted); err != nil {
+		_ = r.SetTrustedProxies(nil)
+		log.Print("Invalid SWITCHAI_TRUSTED_PROXIES; using direct peer addresses")
+	}
+
 	// Serve embedded static files
 	staticFS, err := fs.Sub(staticFiles, "static")
 	if err != nil {
@@ -193,6 +210,24 @@ func generateSessionToken() string {
 	return generateRandomString(32)
 }
 
+// Both login and first-time binding can create a session. Keep the
+// status, payload and headers identical for incorrect and locked attempts.
+func checkLoginCode(c *gin.Context, code string) bool {
+	ip, err := netip.ParseAddr(c.ClientIP())
+	if err == nil {
+		var valid bool
+		valid, err = config.GetConfig().VerifyLoginCode(ip.Unmap().String(), code)
+		if err == nil && valid {
+			return true
+		}
+	}
+	if err != nil {
+		log.Printf("Login verification unavailable: %v", err)
+	}
+	c.JSON(http.StatusUnauthorized, gin.H{"error": "验证码错误"})
+	return false
+}
+
 // login 处理登录（首次访问显示2FA设置，之后验证2FA）
 func login(c *gin.Context) {
 	var req struct {
@@ -212,8 +247,7 @@ func login(c *gin.Context) {
 	}
 
 	// 验证 TOTP 验证码
-	if !totp.Validate(req.Code, cfg.GetTOTPSecret()) {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "验证码错误"})
+	if !checkLoginCode(c, req.Code) {
 		return
 	}
 
@@ -261,9 +295,22 @@ func totpSetup(c *gin.Context) {
 	// 生成二维码 URL
 	otpURL := fmt.Sprintf("otpauth://totp/SwitchAI:admin?secret=%s&issuer=SwitchAI&period=30", secret)
 
+	// Render the enrollment secret locally. Never send it to a QR service.
+	key, err := otp.NewKeyFromURL(otpURL)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "生成二维码失败"})
+		return
+	}
+	img, err := key.Image(360, 360)
+	var imageData bytes.Buffer
+	if err != nil || png.Encode(&imageData, img) != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "生成二维码失败"})
+		return
+	}
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{
-		"secret":  secret,
-		"otpauth": otpURL,
+		"secret": secret, "otpauth": otpURL,
+		"qr_data_url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(imageData.Bytes()),
 	})
 }
 
@@ -305,8 +352,7 @@ func totpVerify(c *gin.Context) {
 	}
 
 	// 验证验证码
-	if !totp.Validate(req.Code, secret) {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "验证码错误"})
+	if !checkLoginCode(c, req.Code) {
 		return
 	}
 

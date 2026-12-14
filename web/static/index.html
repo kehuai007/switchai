@@ -2,98 +2,38 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
     <title>SwitchAI - Anthropic API 聚合服务</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f5f5; padding: 20px; }
-        .container { width: 100%; max-width: 100%; margin: 0 auto; }
-        h1 { color: #333; margin-bottom: 30px; }
-        .card { background: white; border-radius: 8px; padding: 20px; margin-bottom: 20px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
-        .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; margin-bottom: 20px; }
-        .stat-item { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 20px; border-radius: 8px; }
-        .stat-label { font-size: 14px; opacity: 0.9; margin-bottom: 5px; }
-        .stat-value { font-size: 28px; font-weight: bold; }
-        .today-card .stat-item { background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%); }
-        .history-toggle { cursor: pointer; display: flex; align-items: center; gap: 8px; padding: 10px 0; }
         .history-toggle:hover { opacity: 0.8; }
         .history-toggle .arrow { transition: transform 0.3s; }
-        .history-toggle.expanded .arrow { transform: rotate(180deg); }
+        .history-toggle.expanded .arrow { transform: scaleY(-1); }
         .history-content { display: none; padding: 10px 0; }
         .history-content.show { display: block; }
         .history-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
         .history-item { background: #f7fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 12px; text-align: center; }
-        .history-item.today { background: #e6fffa; border-color: #38ef7d; }
+        .history-item.today { background: #e6fffa; border-color: #b5ddd6; }
         .history-date { font-size: 12px; color: #666; margin-bottom: 5px; }
         .history-value { font-size: 18px; font-weight: bold; color: #333; }
         .history-label { font-size: 11px; color: #888; }
-        .provider-list { display: grid; gap: 15px; }
-        .provider-item { border: 2px solid #e0e0e0; border-radius: 8px; padding: 15px; transition: all 0.3s; display: flex; align-items: center; gap: 15px; flex-wrap: nowrap; overflow: hidden; min-width: 0; }
-        .provider-item.active { border-color: #667eea; background: #f0f4ff; }
         .provider-item-header { display: flex; align-items: center; gap: 15px; flex-shrink: 0; }
         .provider-item-header .provider-order { background: #667eea; color: white; width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 14px; flex-shrink: 0; }
-        .provider-item.active .provider-item-header .provider-order { background: #667eea; }
-        .provider-item-info { flex: 0 0 auto; min-width: 200px; max-width: 280px; }
         .provider-item-info h4 { color: #333; margin-bottom: 5px; display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
-        .provider-item-info p { color: #666; font-size: 14px; margin: 3px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .provider-item-info .provider-url { color: #667eea; text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
         .provider-item-stats { display: flex; gap: 20px; flex: 1 1 auto; min-width: 0; flex-shrink: 1; padding-top: 0; border-top: none; align-items: stretch; }
         .provider-stat { text-align: center; display: flex; flex-direction: column; justify-content: flex-start; min-width: 60px; }
         .provider-stat-value { font-size: 16px; font-weight: bold; color: #333; }
         .provider-stat-label { font-size: 12px; color: #666; }
-        .model-chips {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 3px;
-            max-height: 22px;
-            overflow: hidden;
-            cursor: help;
-            transition: max-height 0.2s ease;
-            align-items: center;
-        }
-        .model-chips:hover {
-            max-height: 200px;
-            overflow: visible;
-        }
-        .model-chip {
-            background: #edf2f7;
-            padding: 1px 6px;
-            border-radius: 3px;
-            font-size: 11px;
-            color: #2d3748;
-            white-space: nowrap;
-            line-height: 1.4;
-        }
-        .model-chip-total {
-            font-size: 11px;
-            color: #718096;
-            padding: 1px 4px;
-            white-space: nowrap;
-            line-height: 1.4;
-            font-weight: 500;
-            align-self: center;
-        }
         .model-line { display: grid; grid-template-columns: 1fr; align-items: center; gap: 3px; min-width: 0; max-width: 100%; }
         .model-line > .model-chip { justify-self: start; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-        .model-chip-last { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; overflow: hidden; }
-        .model-chip-last > .model-chip-total { flex: 0 0 auto; }
         .model-line-empty { color: #999; }
         .model-format-block { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; max-width: 100%; }
         .model-format-row { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; font-size: 13px; color: #333; }
-        .model-format-row .model-chips { max-height: none; overflow: visible; cursor: default; flex: 1 1 auto; }
         .model-format-key { font-size: 12px; color: #666; flex-shrink: 0; min-width: 32px; }
         .model-format-value { font-weight: 600; color: #333; }
         .provider-stat-models { align-items: stretch; }
         .provider-item-actions { display: flex; gap: 8px; flex: 0 0 auto; flex-shrink: 0; flex-wrap: nowrap; margin-left: auto; align-items: center; }
-        button { padding: 8px 16px; border: none; border-radius: 4px; cursor: pointer; font-size: 14px; transition: all 0.3s; }
-        .btn-primary { background: #667eea; color: white; }
-        .btn-primary:hover { background: #5568d3; }
-        .btn-danger { background: #f56565; color: white; }
-        .btn-danger:hover { background: #e53e3e; }
-        .btn-success { background: #48bb78; color: white; }
-        .btn-success:hover { background: #38a169; }
-        .btn-warning { background: #ed8936; color: white; }
-        .btn-warning:hover { background: #dd6b20; }
         .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 1000; overflow-y: auto; }
         .modal.show { display: flex; align-items: center; justify-content: center; padding: 20px; }
         .modal-content { background: white; border-radius: 8px; padding: 30px; max-width: 500px; width: 90%; max-height: calc(100vh - 40px); overflow-y: auto; box-sizing: border-box; }
@@ -111,17 +51,11 @@
         .form-group input, .form-group textarea { width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; }
         .form-group textarea { min-height: 80px; resize: vertical; }
         .badge { display: inline-block; padding: 4px 8px; border-radius: 4px; font-size: 12px; font-weight: 500; }
-        .badge-active { background: #48bb78; color: white; }
-        .badge-inactive { background: #cbd5e0; color: #4a5568; }
 
         /* Login styles */
         .login-container { display: flex; align-items: center; justify-content: center; min-height: 100vh; }
-        .login-box { background: white; border-radius: 8px; padding: 40px; box-shadow: 0 4px 20px rgba(0,0,0,0.15); text-align: center; max-width: 400px; width: 90%; }
-        .login-box h1 { margin-bottom: 10px; font-size: 24px; }
-        .login-box p { color: #666; margin-bottom: 30px; }
         .login-box input { width: 100%; padding: 12px; border: 1px solid #ddd; border-radius: 4px; font-size: 16px; margin-bottom: 15px; }
         .login-box button { width: 100%; padding: 12px; font-size: 16px; }
-        .login-error { color: #f56565; margin-top: 10px; font-size: 14px; }
         .qr-container { margin: 20px 0; }
         .qr-code { background: white; padding: 15px; border-radius: 8px; display: inline-block; border: 1px solid #e2e8f0; }
         .qr-code img { display: block; width: 200px; height: 200px; }
@@ -135,15 +69,10 @@
         .key-actions { display: flex; gap: 10px; margin-top: 10px; }
 
         /* Key list */
-        .key-list { display: grid; gap: 15px; }
-        .key-item { border: 2px solid #e0e0e0; border-radius: 8px; padding: 15px; transition: all 0.3s; display: flex; align-items: center; gap: 15px; flex-wrap: nowrap; overflow: hidden; }
         .key-item.disabled { opacity: 0.6; border-color: #cbd5e0; }
         .key-item-header { display: flex; align-items: center; gap: 15px; flex-shrink: 0; }
         .key-item-header .key-order { background: #667eea; color: white; width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 14px; flex-shrink: 0; }
-        .key-item.disabled .key-item-header .key-order { background: #cbd5e0; }
-        .key-item-info { flex: 1; min-width: 0; }
         .key-item-info h4 { color: #333; margin-bottom: 5px; display: flex; align-items: center; gap: 8px; }
-        .key-item-info p { color: #666; font-size: 14px; margin: 3px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .key-item-info .key-value { font-family: monospace; font-size: 12px; color: #667eea; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
         .key-item-info .key-value-masked { font-family: monospace; font-size: 12px; color: #667eea; cursor: pointer; user-select: none; }
         .key-item-info .key-value-masked:hover { text-decoration: underline; }
@@ -151,22 +80,12 @@
         .provider-key-masked:hover { text-decoration: underline; }
         .key-item-stats { display: flex; gap: 20px; flex-shrink: 0; padding-top: 0; border-top: none; }
         .key-stat { text-align: center; }
-        .key-stat-value { font-size: 18px; font-weight: bold; color: #667eea; }
         .key-stat-label { font-size: 12px; color: #666; }
         .key-item-actions { display: flex; gap: 8px; flex-shrink: 0; flex-wrap: nowrap; margin-left: auto; }
         .key-item .ip-list { font-size: 12px; color: #888; margin-top: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; }
 
         .hidden { display: none !important; }
-        .footer { text-align: center; padding: 20px; color: #999; font-size: 12px; }
-        .footer a { color: #667eea; text-decoration: none; }
-        .footer a:hover { text-decoration: underline; }
 
-        .btn-info {
-            background: #4299e1; color: #fff; border: none;
-            padding: 8px 16px; border-radius: 6px;
-            cursor: pointer; font-size: 13px; transition: background 200ms;
-        }
-        .btn-info:hover { background: #3182ce; }
         .key-chart-panel {
             margin-top: 12px; padding: 16px;
             background: #ffffff; border: 1px solid #e2e8f0;
@@ -260,27 +179,6 @@
         .quota-bar-row[data-pid] { cursor: pointer; transition: background 150ms; padding: 2px 4px; border-radius: 4px; }
         .quota-bar-row[data-pid]:hover { background: #f7fafc; }
 
-        .usage-stats-btn {
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-            padding: 6px 12px;
-            margin-top: 6px;
-            font-size: 12px;
-            color: #667eea;
-            background: #f7fafc;
-            border: 1px solid #cbd5e0;
-            border-radius: 4px;
-            cursor: pointer;
-            transition: all 150ms;
-            align-self: flex-start;
-        }
-        .usage-stats-btn:hover {
-            background: #667eea;
-            color: white;
-            border-color: #667eea;
-        }
-
         .modal-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid #e2e8f0; }
         .modal-header h3 { margin: 0; font-size: 16px; color: #2d3748; }
         .modal-close { background: none; border: none; font-size: 24px; line-height: 1; cursor: pointer; color: #999; padding: 0 4px; }
@@ -290,125 +188,137 @@
         .quota-block-toggle input { margin-right: 3px; vertical-align: middle; }
         .quota-block-threshold { font-size: 11px; margin-left: 4px; padding: 0 2px; vertical-align: middle; }
     </style>
+    <link rel="stylesheet" href="/static/app.css">
+    <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
 </head>
-<body>
+<body class="index-page">
     <!-- Login Page -->
     <div id="loginPage" class="login-container hidden">
         <div class="login-box">
-            <h1>SwitchAI</h1>
-            <p id="loginDesc">请输入验证码登录管理界面</p>
+            <h1 class="brand">SwitchAI</h1>
+            <p id="loginDesc">输入动态验证码，登录管理控制台</p>
 
             <!-- 2FA 设置页面（首次访问） -->
             <div id="totpSetupSection" class="hidden">
-                <p style="margin-bottom: 15px;">首次使用，请扫描下方二维码绑定 authenticator 应用</p>
+                <p style="margin-bottom: 15px;">使用身份验证器扫描二维码</p>
                 <div class="qr-container">
                     <div class="qr-code">
-                        <img id="qrCode" src="" alt="QR Code">
+                        <img id="qrCode" alt="绑定身份验证器的二维码">
                     </div>
                 </div>
                 <div class="time-sync">
                     服务器时间: <span id="serverTime" class="time-tick">--:--:--</span>
                 </div>
-                <p style="margin-top: 15px; font-size: 12px; color: #666;">如果二维码无法扫描，可以手动输入密钥:</p>
+                <p style="margin-top: 15px; font-size: 12px; color: #666;">也可手动输入密钥:</p>
                 <p id="totpSecret" style="font-family: monospace; font-size: 14px; color: #667eea; word-break: break-all; padding: 10px; background: #f7fafc; border-radius: 4px; margin-top: 5px;"></p>
             </div>
 
             <!-- 验证码输入框 -->
             <div id="totpCodeSection" class="hidden">
-                <input type="text" id="loginCode" placeholder="请输入6位验证码" maxlength="6">
-                <button id="loginBtn" class="btn-primary hidden" onclick="doLogin()">登录</button>
-                <button id="bindBtn" class="btn-success" onclick="bindTotp()">绑定</button>
+                <label for="loginCode">动态验证码</label>
+                <input type="text" id="loginCode" placeholder="6 位数字" maxlength="6" inputmode="numeric" autocomplete="one-time-code" enterkeyhint="done" aria-describedby="loginError">
+                <button id="loginBtn" class="btn-primary hidden" onclick="submitCode()">登录</button>
+                <button id="bindBtn" class="btn-success" onclick="submitCode()">绑定</button>
             </div>
 
-            <div id="loginError" class="login-error hidden"></div>
+            <div id="loginError" role="alert" class="login-error hidden"></div>
         </div>
     </div>
 
     <!-- Main Content -->
     <div id="mainContent" class="container hidden">
-        <h1 style="display: flex; justify-content: space-between; align-items: center;">
-            <span>SwitchAI - Anthropic API 聚合服务</span>
-            <div style="display: flex; gap: 10px; align-items: center;">
-                <a id="appVersion" href="https://github.com/kehuai007/switchai" target="_blank" style="font-size: 12px; color: #667eea; text-decoration: none;">v1.1.7</a>
-                <a href="/stats.html" style="font-size: 16px; color: #667eea; text-decoration: none; padding: 8px 16px; border-radius: 4px; transition: all 0.3s;">使用统计</a>
-                <a href="/log.html" style="font-size: 16px; color: #667eea; text-decoration: none; padding: 8px 16px; border-radius: 4px; transition: all 0.3s;">Token Stats</a>
-                <button class="btn-danger" onclick="doLogout()" style="padding: 8px 16px;">退出登录</button>
+        <header class="appbar">
+            <h1><a class="brand" href="/">SwitchAI</a></h1>
+            <nav aria-label="主导航">
+                <a href="/" aria-current="page">管理概览</a>
+                <a href="/stats.html">使用统计</a>
+                <a href="/log.html">请求日志</a>
+            </nav>
+            <div class="app-actions">
+                <a id="appVersion" href="https://github.com/kehuai007/switchai" target="_blank" rel="noopener">版本</a>
+                <button class="logout" onclick="doLogout()">退出登录</button>
             </div>
-        </h1>
+        </header>
 
-        <div class="card">
-            <h2 style="margin-bottom: 15px;">总体统计</h2>
-            <div class="stats">
-                <div class="stat-item">
-                    <div class="stat-label">总输入 Token</div>
-                    <div class="stat-value" id="totalInput">0</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-label">总输出 Token</div>
-                    <div class="stat-value" id="totalOutput">0</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-label">总计 Token</div>
-                    <div class="stat-value" id="totalTokens">0</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-label">缓存读 Token</div>
-                    <div class="stat-value" id="totalCacheRead">0</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-label">缓存写 Token</div>
-                    <div class="stat-value" id="totalCacheWrite">0</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-label" title="累计值包含缓存统计上线前的历史请求">缓存命中率（累计）</div>
-                    <div class="stat-value" id="totalCacheHitRate">0%</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-label">总请求数</div>
-                    <div class="stat-value" id="totalRequestCount">0</div>
+        <div class="overview" data-period="today">
+            <div class="period-switch" role="group" aria-label="统计时段">
+                <button type="button" data-period="today" aria-pressed="true">今日统计</button>
+                <button type="button" data-period="all" aria-pressed="false">累计统计</button>
+            </div>
+            <div class="card overall-card">
+                <h2>累计统计</h2>
+                <div class="stats">
+                    <div class="stat-item">
+                        <div class="stat-label">输入 Token</div>
+                        <div class="stat-value" id="totalInput">0</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-label">输出 Token</div>
+                        <div class="stat-value" id="totalOutput">0</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-label">总计 Token</div>
+                        <div class="stat-value" id="totalTokens">0</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-label">缓存读 Token</div>
+                        <div class="stat-value" id="totalCacheRead">0</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-label">缓存写 Token</div>
+                        <div class="stat-value" id="totalCacheWrite">0</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-label" title="累计值包含缓存统计上线前的历史请求">缓存命中率</div>
+                        <div class="stat-value" id="totalCacheHitRate">0%</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-label">请求数</div>
+                        <div class="stat-value" id="totalRequestCount">0</div>
+                    </div>
                 </div>
             </div>
+
+            <div class="card today-card">
+                <h2>今日统计</h2>
+                <div class="stats">
+                    <div class="stat-item">
+                        <div class="stat-label">输入 Token</div>
+                        <div class="stat-value" id="todayInput">0</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-label">输出 Token</div>
+                        <div class="stat-value" id="todayOutput">0</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-label">总计 Token</div>
+                        <div class="stat-value" id="todayTokens">0</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-label">缓存读 Token</div>
+                        <div class="stat-value" id="todayCacheRead">0</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-label">缓存写 Token</div>
+                        <div class="stat-value" id="todayCacheWrite">0</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-label">缓存命中率</div>
+                        <div class="stat-value" id="todayCacheHitRate">0%</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-label">请求数</div>
+                        <div class="stat-value" id="todayRequestCount">0</div>
+                    </div>
+                </div>
+            </div>
+
         </div>
-
-        <div class="card today-card">
-            <h2 style="margin-bottom: 15px;">今日统计</h2>
-            <div class="stats">
-                <div class="stat-item">
-                    <div class="stat-label">今日输入 Token</div>
-                    <div class="stat-value" id="todayInput">0</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-label">今日输出 Token</div>
-                    <div class="stat-value" id="todayOutput">0</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-label">今日总计 Token</div>
-                    <div class="stat-value" id="todayTokens">0</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-label">今日缓存读 Token</div>
-                    <div class="stat-value" id="todayCacheRead">0</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-label">今日缓存写 Token</div>
-                    <div class="stat-value" id="todayCacheWrite">0</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-label">今日缓存命中率</div>
-                    <div class="stat-value" id="todayCacheHitRate">0%</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-label">今日请求数</div>
-                    <div class="stat-value" id="todayRequestCount">0</div>
-                </div>
-            </div>
-        </div>
-
-        <div class="card">
-            <div class="history-toggle" onclick="toggleHistory()">
-                <span>近7日统计</span>
-                <span class="arrow">▼</span>
-            </div>
+        <div class="card history-card">
+            <button type="button" class="history-toggle" aria-expanded="false" aria-controls="historyContent" onclick="toggleHistory()">
+                <span>近 7 日统计</span>
+                <span class="arrow" aria-hidden="true"></span>
+            </button>
             <div class="history-content" id="historyContent">
                 <p style="font-size: 12px; color: #999; margin-bottom: 10px;">按天统计；缓存读/写从本次统计升级后开始记录，升级前的日期显示 0%。</p>
                 <div class="history-grid" id="historyGrid"></div>
@@ -416,15 +326,15 @@
         </div>
 
         <div class="card">
-            <div style="display: flex; align-items: center; gap: 16px; margin-bottom: 20px;">
-                <h2 style="margin: 0;">API 服务器密钥</h2>
+            <div class="section-head">
+                <h2>API 服务器密钥</h2>
                 <button class="btn-primary" onclick="showAddKeyModal()">添加密钥</button>
             </div>
-            <div id="keyList"></div>
+            <div class="key-list" id="keyList"></div>
         </div>
 
         <div class="card">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
+            <div class="section-head">
                 <h2>API 提供商</h2>
                 <button class="btn-primary" onclick="showAddModal()">添加提供商</button>
             </div>
@@ -437,7 +347,7 @@
         <div class="modal-content modal-wide">
             <div class="modal-header-bar">
                 <h2>添加 API 提供商</h2>
-                <button type="button" class="modal-close" onclick="hideAddModal()">×</button>
+                <button type="button" aria-label="关闭" class="modal-close" onclick="hideAddModal()">×</button>
             </div>
             <form id="addForm">
                 <div class="form-group">
@@ -476,8 +386,8 @@
                     </label>
                     <p style="font-size: 12px; color: #666; margin-top: 5px;">未激活的 provider 不能被路由到</p>
                 </div>
-                <div style="display: flex; gap: 10px; justify-content: flex-end;">
-                    <button type="button" class="btn-danger" onclick="hideAddModal()">取消</button>
+                <div class="form-actions">
+                    <button type="button" class="btn-neutral" onclick="hideAddModal()">取消</button>
                     <button type="submit" class="btn-success">添加</button>
                 </div>
             </form>
@@ -489,7 +399,7 @@
         <div class="modal-content modal-wide">
             <div class="modal-header-bar">
                 <h2>编辑 API 提供商</h2>
-                <button type="button" class="modal-close" onclick="hideEditModal()">×</button>
+                <button type="button" aria-label="关闭" class="modal-close" onclick="hideEditModal()">×</button>
             </div>
             <form id="editForm">
                 <input type="hidden" name="id" id="editId">
@@ -534,9 +444,9 @@
                     <p style="font-size: 12px; color: #666; margin-top: 5px;">选择用于测试连接的模型（来自"模型名称"字段的分号分隔列表）</p>
                 </div>
                 <div id="testResult" class="hidden" style="margin-bottom: 15px; padding: 10px; border-radius: 4px; font-size: 14px; white-space: pre-wrap; max-height: 300px; overflow-y: auto;"></div>
-                <div style="display: flex; gap: 10px; justify-content: flex-end;">
+                <div class="form-actions">
                     <button type="button" class="btn-warning" onclick="testProvider()">测试连接</button>
-                    <button type="button" class="btn-danger" onclick="hideEditModal()">取消</button>
+                    <button type="button" class="btn-neutral" onclick="hideEditModal()">取消</button>
                     <button type="submit" class="btn-success">保存</button>
                 </div>
             </form>
@@ -552,8 +462,8 @@
                     <label>备注</label>
                     <input type="text" name="remark" placeholder="例如: 用户A的密钥">
                 </div>
-                <div style="display: flex; gap: 10px; justify-content: flex-end;">
-                    <button type="button" class="btn-danger" onclick="hideAddKeyModal()">取消</button>
+                <div class="form-actions">
+                    <button type="button" class="btn-neutral" onclick="hideAddKeyModal()">取消</button>
                     <button type="submit" class="btn-success">添加</button>
                 </div>
             </form>
@@ -565,14 +475,14 @@
         <div class="modal-content modal-xwide modal-flex">
             <div class="modal-header-bar">
                 <h2>编辑 API 密钥</h2>
-                <button type="button" class="modal-close" onclick="hideEditKeyModal()">×</button>
+                <button type="button" aria-label="关闭" class="modal-close" onclick="hideEditKeyModal()">×</button>
             </div>
             <form id="editKeyForm">
                 <input type="hidden" name="id" id="editKeyId">
                 <div class="modal-body-scroll">
                 <div class="form-group">
                     <label>密钥</label>
-                    <div style="display: flex; align-items: center; gap: 10px;">
+                    <div class="key-input-row">
                         <input type="text" id="editKeyInput" style="font-family: monospace; color: #667eea; flex: 1; padding: 6px 10px; border: 1px solid #cbd5e0; border-radius: 4px;" placeholder="sk- + 16 位字母数字" />
                         <button type="button" class="btn-primary" onclick="regenerateEditKey()" style="padding: 5px 10px; font-size: 12px;">重新生成</button>
                         <button type="button" class="btn-primary" onclick="toggleEditKeyVisibility()" style="padding: 5px 10px; font-size: 12px;">显示/隐藏</button>
@@ -611,7 +521,7 @@
                 </div>
                 <div style="border-top: 1px solid #e2e8f0; padding-top: 15px; margin-top: 10px;">
                     <h4 style="margin-bottom: 10px; color: #4a5568;">限额设置 (0 = 不限)</h4>
-                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+                    <div class="limit-fields">
                         <div class="form-group">
                             <label>每日请求次数限额</label>
                             <input type="number" name="daily_req_limit" id="editKeyDailyReqLimit" placeholder="0=不限" min="0">
@@ -638,7 +548,7 @@
                 </div>
                 </div>
                 <div class="modal-footer-actions">
-                    <button type="button" class="btn-danger" onclick="hideEditKeyModal()">取消</button>
+                    <button type="button" class="btn-neutral" onclick="hideEditKeyModal()">取消</button>
                     <button type="submit" class="btn-success">保存</button>
                 </div>
             </form>
@@ -650,7 +560,7 @@
         <div class="modal-content" style="max-width: 1100px;">
             <div class="modal-header">
                 <h3 id="quotaChartTitle">用量统计</h3>
-                <button class="modal-close" onclick="hideQuotaChartModal()">×</button>
+                <button type="button" aria-label="关闭" class="modal-close" onclick="hideQuotaChartModal()">×</button>
             </div>
             <div class="bucket-toggle" id="quotaRangeToggle">
                 <button data-range="1h" class="active">1h</button>
@@ -675,7 +585,7 @@
         let serverKeys = [];
         let keyStats = {};
         let totpEnabled = false;
-        let totpSetupComplete = false;
+        let serverTimeTimer;
         let serverTimeOffset = 0;
 
         // 客户端标识：用于服务端识别变更来源标签，避免回声刷新
@@ -750,7 +660,6 @@
             document.getElementById('loginPage').classList.remove('hidden');
             document.getElementById('mainContent').classList.add('hidden');
             checkTotpStatus();
-            startServerTimeTick();
         }
 
         function showMainContent() {
@@ -764,25 +673,29 @@
         async function checkTotpStatus() {
             try {
                 const res = await fetch('/api/totp/status');
+                const serverDate = Date.parse(res.headers.get('Date'));
+                serverTimeOffset = Number.isFinite(serverDate) ? serverDate - Date.now() : 0;
                 const data = await res.json();
 
                 if (data.enabled) {
                     // 2FA 已启用，显示登录界面
                     totpEnabled = true;
-                    totpSetupComplete = true;
+
                     document.getElementById('totpSetupSection').classList.add('hidden');
                     document.getElementById('totpCodeSection').classList.remove('hidden');
                     document.getElementById('bindBtn').classList.add('hidden');
                     document.getElementById('loginBtn').classList.remove('hidden');
-                    document.getElementById('loginDesc').textContent = '请输入验证码登录管理界面';
+                    document.getElementById('loginDesc').textContent = '输入动态验证码，登录管理控制台';
                 } else {
                     // 2FA 未启用，显示绑定界面
                     totpEnabled = false;
-                    totpSetupComplete = false;
+
                     document.getElementById('totpSetupSection').classList.remove('hidden');
                     document.getElementById('totpCodeSection').classList.remove('hidden');
                     document.getElementById('bindBtn').classList.remove('hidden');
+                    document.getElementById('loginBtn').classList.add('hidden');
                     document.getElementById('loginDesc').textContent = '首次使用，请先绑定 2FA';
+                    startServerTimeTick();
                     await setupTotp();
                 }
             } catch (err) {
@@ -796,76 +709,79 @@
                 const res = await fetch('/api/totp/setup', { method: 'POST' });
                 const data = await res.json();
 
-                if (data.otpauth) {
-                    // 生成二维码
-                    const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(data.otpauth)}`;
-                    document.getElementById('qrCode').src = qrUrl;
+                if (res.ok && data.qr_data_url) {
+                    document.getElementById('qrCode').src = data.qr_data_url;
                     document.getElementById('totpSecret').textContent = data.secret;
-                    totpSetupComplete = false;
+
+                } else {
+                    showError(data.error || '无法加载绑定信息，请刷新重试');
                 }
             } catch (err) {
-                console.error('设置2FA失败:', err);
+                showError('无法加载绑定信息，请刷新重试');
             }
         }
 
-        // 绑定 TOTP
-        async function bindTotp() {
-            const code = document.getElementById('loginCode').value.trim();
-            if (!code || code.length !== 6) {
+        const codeField = document.getElementById('loginCode');
+        codeField.addEventListener('input', () => {
+            codeField.value = codeField.value.replace(/\D/g, '').slice(0, 6);
+            document.getElementById('loginError').classList.add('hidden');
+        });
+        codeField.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' && !event.isComposing) submitCode();
+        });
+
+        async function submitCode() {
+            const button = document.getElementById(totpEnabled ? 'loginBtn' : 'bindBtn');
+            if (button.disabled) return;
+            const code = codeField.value.trim();
+            if (!/^\d{6}$/.test(code)) {
                 showError('请输入6位验证码');
+                codeField.focus();
                 return;
             }
-
+            button.disabled = true;
             try {
-                const res = await fetch('/api/totp/verify', {
+                const res = await fetch(totpEnabled ? '/api/login' : '/api/totp/verify', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ code })
+                    body: JSON.stringify({ code }),
                 });
-
-                if (res.ok) {
-                    // 绑定成功，直接进入首页
-                    showMainContent();
-                    loadServerKeys();
-                    loadKeyStats();
-                    loadProviders();
-                    loadStats();
-                    loadDailyStats();
-                    connectWebSocket();
-                } else {
+                if (!res.ok) {
                     const data = await res.json();
-                    showError(data.error || '验证失败');
+                    showError(data.error || '验证码错误');
+                    codeField.select();
+                    return;
                 }
+                codeField.value = '';
+                document.getElementById('qrCode').removeAttribute('src');
+                document.getElementById('totpSecret').textContent = '';
+                document.getElementById('loginError').classList.add('hidden');
+                showMainContent();
+                loadServerKeys();
+                loadKeyStats();
+                loadProviders();
+                loadStats();
+                loadDailyStats();
+                connectWebSocket();
             } catch (err) {
-                showError('网络错误');
-            }
-        }
-
-        // 服务器时间同步
-        async function syncServerTime() {
-            const localBefore = Date.now();
-            try {
-                const res = await fetch('/api/totp/status');
-                const localAfter = Date.now();
-                // 粗略计算服务器时间（假设网络延迟对称）
-                serverTimeOffset = localAfter - localBefore / 2 - localBefore;
-            } catch (err) {
-                serverTimeOffset = 0;
+                showError('网络错误，请重试');
+            } finally {
+                button.disabled = false;
             }
         }
 
         function startServerTimeTick() {
-            syncServerTime();
+            stopServerTimeTick();
             updateServerTime();
-            setInterval(updateServerTime, 1000);
+            serverTimeTimer = setInterval(updateServerTime, 1000);
         }
 
         function stopServerTimeTick() {
-            // 不需要停止，interval 会自动不执行
+            clearInterval(serverTimeTimer);
         }
 
         function updateServerTime() {
-            const now = new Date();
+            const now = new Date(Date.now() + serverTimeOffset);
             const hours = String(now.getHours()).padStart(2, '0');
             const minutes = String(now.getMinutes()).padStart(2, '0');
             const seconds = String(now.getSeconds()).padStart(2, '0');
@@ -876,39 +792,6 @@
             const errorEl = document.getElementById('loginError');
             errorEl.textContent = msg;
             errorEl.classList.remove('hidden');
-        }
-
-        async function doLogin() {
-            const code = document.getElementById('loginCode').value.trim();
-            const errorEl = document.getElementById('loginError');
-
-            if (!code || code.length !== 6) {
-                showError('请输入6位验证码');
-                return;
-            }
-
-            try {
-                const res = await fetch('/api/login', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ code })
-                });
-
-                if (res.ok) {
-                    showMainContent();
-                    loadServerKeys();
-                    loadKeyStats();
-                    loadProviders();
-                    loadStats();
-                    loadDailyStats();
-                    connectWebSocket();
-                } else {
-                    const data = await res.json();
-                    showError(data.error || '验证失败');
-                }
-            } catch (err) {
-                showError('网络错误，请重试');
-            }
         }
 
         async function doLogout() {
@@ -951,6 +834,15 @@
 
         function renderServerKeys() {
             const list = document.getElementById('keyList');
+            const remaining = new Set(serverKeys.map(k => k.id));
+            for (const [keyId, state] of keyCharts) {
+                if (remaining.has(keyId)) continue;
+                state.reqSeq++;
+                state.observer.disconnect();
+                state.chart.dispose();
+                keyCharts.delete(keyId);
+                keyStatsCache.delete(keyId);
+            }
             if (serverKeys.length === 0) {
                 list.innerHTML = '<p style="color: #999; text-align: center; padding: 40px;">暂无密钥，请添加一个</p>';
                 return;
@@ -973,10 +865,10 @@
                 // 构建限额显示（花费单价不统一，已移除花费限额）
                 const limits = [];
                 if (k.daily_req_limit > 0) {
-                    limits.push(`<span style="color: #ed8936;">日请求 ${stat.today_req_count || 0}/${k.daily_req_limit}</span>`);
+                    limits.push(`<span class="limit-summary">日请求 ${stat.today_req_count || 0}/${k.daily_req_limit}</span>`);
                 }
                 if (k.total_req_limit > 0) {
-                    limits.push(`<span style="color: #ed8936;">总请求 ${stat.request_count || 0}/${k.total_req_limit}</span>`);
+                    limits.push(`<span class="limit-summary">总请求 ${stat.request_count || 0}/${k.total_req_limit}</span>`);
                 }
 
                 return `
@@ -985,7 +877,7 @@
                             <div class="key-order">${index + 1}</div>
                             <div class="key-item-info">
                                 <h4>
-                                    ${k.remark || '未备注'}
+                                    ${escapeHtml(k.remark || '未备注')}
                                     ${k.is_enabled ? '<span class="badge badge-active">启用</span>' : '<span class="badge badge-inactive">禁用</span>'}
                                 </h4>
                                 <p><span class="key-value-masked" onclick="toggleKeyVisibility(this, '${k.key}')" title="点击显示密钥">${'•'.repeat(k.key.length)}</span></p>
@@ -1179,12 +1071,12 @@
 
             tr.innerHTML = `
                 <td style="padding: 6px; border: 1px solid #e2e8f0;">
-                    <input type="text" class="mapping-user-model" value="${userModelVal}" placeholder="claude-sonnet-4-5" style="width: 100%; padding: 6px;" required>
+                    <input type="text" class="mapping-user-model" value="${escapeHtml(userModelVal)}" placeholder="claude-sonnet-4-5" style="width: 100%; padding: 6px;" required>
                 </td>
                 <td style="padding: 6px; border: 1px solid #e2e8f0;">
                     <select class="mapping-provider-id" style="width: 100%; padding: 6px;">
                         <option value="">-- 选择 provider --</option>
-                        ${providers.map(p => `<option value="${p.id}" ${p.id === providerIdVal ? 'selected' : ''}>${p.name}</option>`).join('')}
+                        ${providers.map(p => `<option value="${p.id}" ${p.id === providerIdVal ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
                     </select>
                 </td>
                 <td style="padding: 6px; border: 1px solid #e2e8f0;">
@@ -1198,7 +1090,7 @@
                 <td style="padding: 6px; border: 1px solid #e2e8f0;">
                     <select class="mapping-fallback-provider" style="width: 100%; padding: 6px;">
                         <option value="">-- 无 --</option>
-                        ${providers.map(p => `<option value="${p.id}" ${p.id === fallbackProviderVal ? 'selected' : ''}>${p.name}</option>`).join('')}
+                        ${providers.map(p => `<option value="${p.id}" ${p.id === fallbackProviderVal ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
                     </select>
                 </td>
                 <td style="padding: 6px; border: 1px solid #e2e8f0;">
@@ -1211,10 +1103,24 @@
                 </td>
                 <td class="mapping-status" style="padding: 6px; border: 1px solid #e2e8f0; font-size: 11px; color: #666;"></td>
                 <td style="padding: 6px; border: 1px solid #e2e8f0; white-space: nowrap;">
-                    <button type="button" class="btn-primary" style="font-size: 11px; padding: 5px 8px; margin-right: 4px; white-space: nowrap;" onclick="clearMappingFallback(this.closest('tr'))">清空兜底</button>
+                    <button type="button" class="btn-neutral" style="font-size: 12px; padding: 5px 8px; margin-right: 4px; white-space: nowrap;" onclick="clearMappingFallback(this.closest('tr'))">清空兜底</button>
                     <button type="button" class="btn-danger" style="font-size: 11px; padding: 5px 8px; white-space: nowrap;" onclick="deleteMappingRow(this.closest('tr'))">删除</button>
                 </td>
             `;
+
+            // Label fields on stacked layouts, including rows added after opening the dialog.
+            const headings = document.querySelectorAll('#mappingsTable thead th');
+            Array.from(tr.cells).forEach((cell, i) => {
+                const control = cell.querySelector('input:not(.mapping-image-route), select');
+                if (!control) return;
+                const label = document.createElement('label');
+                label.className = 'mobile-field-label';
+                const caption = document.createElement('span');
+                caption.textContent = headings[i].textContent;
+                label.append(caption);
+                cell.prepend(label);
+                label.append(control);
+            });
 
             const userModelInput = tr.querySelector('.mapping-user-model');
             const providerSelect = tr.querySelector('.mapping-provider-id');
@@ -1550,7 +1456,7 @@
                     <div class="history-value">${formatToken(day.total_tokens)}</div>
                     <div class="history-label">Token</div>
                     <div class="history-value" style="font-size: 14px; color: #38a169;">${formatPercent(day.cache_hit_rate || cacheHitRate(day.input_tokens, day.cache_read_tokens, day.cache_write_tokens))}</div>
-                    <div class="history-label">缓存命中 · ${day.request_count} 请求</div>
+                    <div class="history-label">缓存命中 · ${day.request_count ?? 0} 请求</div>
                 </div>
             `).join('');
         }
@@ -1578,6 +1484,7 @@
             const toggle = document.querySelector('.history-toggle');
             const content = document.getElementById('historyContent');
             toggle.classList.toggle('expanded');
+            toggle.setAttribute('aria-expanded', toggle.classList.contains('expanded'));
             content.classList.toggle('show');
         }
 
@@ -1782,21 +1689,11 @@
             if (models.length === 0) {
                 return `<div class="model-line"><span class="model-line-empty">—</span></div>`;
             }
-            const visible = models.slice(0, 2);
-            const rest = models.length - visible.length;
-            const chips = visible.map(m => `<span class="model-chip">${escapeHtml(m)}</span>`).join('');
-            // 最后一个 chip + 总数标签 放在同一行（同一 flex 容器）：
-            // 这样 (N个) 永远紧贴最后一个模型名，不被父 grid 折到下一行。
-            if (rest > 0) {
-                return `<div class="model-line">
-                    <span class="model-chip">${escapeHtml(visible[0])}</span>
-                    <span class="model-chip model-chip-last">${escapeHtml(visible[1])}<span class="model-chip-total">(${rest}个)</span></span>
-                </div>`;
-            }
-            return `<div class="model-line">
-                <span class="model-chip">${escapeHtml(visible[0])}</span>
-                <span class="model-chip">${escapeHtml(visible[1])}</span>
-            </div>`;
+            const chips = models.map(m => '<span class="model-chip">' + escapeHtml(m) + '</span>');
+            const extra = chips.length > 2
+                ? '<details class="more-models"><summary>更多模型（' + (chips.length - 2) + '）</summary>' + chips.slice(2).join('') + '</details>'
+                : '';
+            return '<div class="model-line">' + chips.slice(0, 2).join('') + extra + '</div>';
         }
 
         // 合并「模型」与「格式」为一个区块，两行布局：
@@ -1890,16 +1787,16 @@
                 return;
             }
 
-            list.innerHTML = providers.map(p => `
+            list.innerHTML = providers.map((p, index) => `
                 <div class="provider-item ${p.is_active ? 'active' : ''}">
                     <div class="provider-item-header">
-                        <div class="provider-order">${p.order || 0}</div>
+                        <div class="provider-order">${p.order || index + 1}</div>
                         <div class="provider-item-info">
                             <h4>
-                                ${p.name}
+                                ${escapeHtml(p.name)}
                                 ${p.is_active ? '<span class="badge badge-active">已激活</span>' : '<span class="badge badge-inactive">未激活</span>'}
                             </h4>
-                            <p><span class="provider-url">${p.base_url}</span></p>
+                            <p><span class="provider-url">${escapeHtml(p.base_url)}</span></p>
                         </div>
                     </div>
                     <div class="provider-item-stats">
@@ -1920,7 +1817,7 @@
                         <button type="button" class="usage-stats-btn"
                                 data-pid="${p.id}" title="用量统计"
                                 onclick="showUsageStatsModal('${p.id}')">
-                            📊 用量统计
+                            用量统计
                         </button>
                     </div>
                     <div class="provider-item-actions">
@@ -2319,6 +2216,12 @@
         });
 
         // 初始检查
+        document.querySelectorAll('.period-switch button').forEach(btn => {
+            btn.addEventListener('click', () => {
+                btn.closest('.overview').dataset.period = btn.dataset.period;
+                btn.parentElement.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b === btn));
+            });
+        });
         checkAuth();
 
         // Key 统计图表
@@ -2328,6 +2231,8 @@
         async function toggleKeyChart(keyId, btn) {
             const existing = keyCharts.get(keyId);
             if (existing) {
+                existing.reqSeq++;
+                existing.observer.disconnect();
                 existing.chart.dispose();
                 keyCharts.delete(keyId);
                 existing.panel.remove();
@@ -2349,15 +2254,17 @@
                 </div>
                 <div class="chart" style="height: 280px;"></div>
             `;
-            // 必须用 afterend 作为兄弟节点插入：.key-item 是 flex (flex-wrap:nowrap; overflow:hidden)，
-            // appendChild 会让 280px 高的 panel 被裁剪。
+            // 图表占满整行，在密钥列表更新时保留对应节点。
             btn.closest('.key-item').insertAdjacentElement('afterend', panel);
 
             const chartEl = panel.querySelector('.chart');
             const chart = echarts.init(chartEl, null, { renderer: 'canvas' });
             const state = { chart, panel, toggleBtn: btn, reqSeq: 0 };
             keyCharts.set(keyId, state);
-            new ResizeObserver(() => chart.resize()).observe(chartEl);
+            state.observer = new ResizeObserver(() => {
+                if (!chart.isDisposed()) chart.resize();
+            });
+            state.observer.observe(chartEl);
 
             await loadKeyChart(keyId, '5h', state);
 
@@ -2373,6 +2280,7 @@
         async function loadKeyChart(keyId, bucket, state) {
             // 5 分钟内同 bucket 复用缓存；缓存必须与「今天」绑定，否则 23:58 缓存会被
             // 00:03 复用，但 GetKeyTodayBuckets 只返回「今天」的数据（旧缓存变成昨天的）。
+            const mySeq = ++state.reqSeq;
             const cached = keyStatsCache.get(keyId)?.get(bucket);
             const todayKey = new Date().toISOString().slice(0, 10);
             if (cached && cached.day === todayKey && Date.now() - cached.ts < 5 * 60 * 1000) {
@@ -2382,7 +2290,6 @@
                 return;
             }
 
-            const mySeq = ++state.reqSeq;
             try {
                 const res = await fetch(`/api/server-keys/${keyId}/today-stats?bucket=${bucket}`);
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2440,7 +2347,7 @@
                 animation: true,
                 animationDuration: 400,
                 tooltip: {
-                    trigger: 'axis',
+                    trigger: 'axis', confine: true,
                     backgroundColor: '#ffffff',
                     borderColor: '#cbd5e0',
                     textStyle: { color: '#2d3748' },
@@ -2472,11 +2379,12 @@
                     }
                 },
                 legend: {
+                    type: 'scroll', left: 0, right: 0, itemWidth: 14, itemHeight: 10,
                     data: ['输入 token', '输出 token', '缓存读', '缓存写', '请求数', '总 Token'],
                     top: 0,
                     textStyle: { color: '#4a5568', fontSize: 12 }
                 },
-                grid: { left: 60, right: 110, top: 40, bottom: 40 },
+                grid: { left: 10, right: 10, top: 62, bottom: 12, containLabel: true },
                 xAxis: {
                     type: 'category',
                     data: labels,
@@ -2488,10 +2396,7 @@
                     { type: 'value', name: 'Tokens', position: 'left',
                       axisLabel: { color: '#718096', formatter: v => formatTokenCount(v) },
                       splitLine: { lineStyle: { color: '#edf2f7' } } },
-                    { type: 'value', name: '请求数', position: 'left', offset: 50,
-                      axisLabel: { color: '#718096' },
-                      splitLine: { show: false } },
-                    { type: 'value', name: '总 Token', position: 'right', offset: 50,
+                    { type: 'value', name: '请求数', position: 'right',
                       axisLabel: { color: '#718096', formatter: v => formatTokenCount(v) },
                       splitLine: { show: false } }
                 ],
@@ -2515,7 +2420,7 @@
                       itemStyle: { color: 'rgba(237,137,54,0.25)' },
                       barWidth: '40%',
                       data: buckets.map(b => b.request_count) },
-                    { name: '总 Token', type: 'line', yAxisIndex: 2, smooth: true, symbol: 'none',
+                    { name: '总 Token', type: 'line', yAxisIndex: 0, smooth: true, symbol: 'none',
                       itemStyle: { color: '#ec4899' },
                       lineStyle: { color: '#ec4899', width: 2 },
                       data: buckets.map(b => b.total_tokens || (b.input_tokens + b.output_tokens + (b.cache_read_tokens || 0) + (b.cache_write_tokens || 0))) }
@@ -2766,9 +2671,9 @@
             }
 
             return {
-                grid: { left: 70, right: 70, top: 40, bottom: 50 },
-                tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
-                legend: { top: 4, data: legendData },
+                grid: { left: 12, right: 12, top: 58, bottom: 18, containLabel: true },
+                tooltip: { trigger: 'axis', confine: true, axisPointer: { type: 'cross' } },
+                legend: { type: 'scroll', top: 4, left: 0, right: 0, itemWidth: 14, data: legendData },
                 xAxis: { type: 'time', min: xMin, max: xMax },
                 yAxis: yAxes,
                 series,
