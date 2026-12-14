@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -617,7 +618,7 @@ func openAIMessagesToClaude(raw interface{}) (string, []interface{}) {
 				case string:
 					if strings.TrimSpace(args) != "" {
 						var parsed interface{}
-						if err := json.Unmarshal([]byte(args), &parsed); err == nil {
+						if err := decodeJSON([]byte(args), &parsed); err == nil {
 							input = parsed
 						}
 					}
@@ -744,7 +745,7 @@ func openAIImagePartToClaude(pm map[string]interface{}) (interface{}, bool) {
 	if strings.HasPrefix(url, "data:") {
 		rest := strings.TrimPrefix(url, "data:")
 		comma := strings.Index(rest, ",")
-		if comma < 0 {
+		if comma < 0 || comma+1 == len(rest) || !strings.HasSuffix(strings.ToLower(rest[:comma]), ";base64") {
 			return nil, false
 		}
 		meta := rest[:comma]
@@ -914,7 +915,7 @@ func convertOpenAIToClaude(openaiResp map[string]interface{}) map[string]interfa
 			case string:
 				if strings.TrimSpace(args) != "" {
 					var parsed interface{}
-					if err := json.Unmarshal([]byte(args), &parsed); err == nil {
+					if err := decodeJSON([]byte(args), &parsed); err == nil {
 						input = parsed
 					}
 				}
@@ -939,8 +940,9 @@ func convertOpenAIToClaude(openaiResp map[string]interface{}) map[string]interfa
 
 func claudeUsageToOpenAI(v interface{}) map[string]interface{} {
 	usage := asMap(v)
-	inputTokens, _ := asInt(usage["input_tokens"])
-	outputTokens, _ := asInt(usage["output_tokens"])
+	snap := parseClaudeUsage(usage)
+	inputTokens := snap.inputTokens + snap.cacheReadTokens + snap.cacheWriteTokens
+	outputTokens := snap.outputTokens
 	result := map[string]interface{}{
 		"prompt_tokens":     inputTokens,
 		"completion_tokens": outputTokens,
@@ -954,16 +956,14 @@ func claudeUsageToOpenAI(v interface{}) map[string]interface{} {
 
 func openAIUsageToClaude(v interface{}) map[string]interface{} {
 	usage := asMap(v)
-	inputTokens, _ := asInt(usage["prompt_tokens"])
-	outputTokens, _ := asInt(usage["completion_tokens"])
+	snap := parseOpenAIUsage(usage)
+	inputTokens, outputTokens := snap.inputTokens, snap.outputTokens
 	result := map[string]interface{}{
 		"input_tokens":  inputTokens,
 		"output_tokens": outputTokens,
 	}
-	if details := asMap(usage["prompt_tokens_details"]); details != nil {
-		if cached, ok := asInt(details["cached_tokens"]); ok && cached > 0 {
-			result["cache_read_input_tokens"] = cached
-		}
+	if snap.cacheReadTokens > 0 {
+		result["cache_read_input_tokens"] = snap.cacheReadTokens
 	}
 	return result
 }
@@ -991,9 +991,14 @@ func parseOpenAIUsage(usage map[string]interface{}) usageSnapshot {
 	if usage == nil {
 		return s
 	}
-	if prompt, ok := asInt(usage["prompt_tokens"]); ok {
+	// Chat Completions and Responses use different names for the same counters.
+	inputKey, outputKey := "prompt_tokens", "completion_tokens"
+	if usage["prompt_tokens"] == nil && usage["completion_tokens"] == nil {
+		inputKey, outputKey = "input_tokens", "output_tokens"
+	}
+	if prompt, ok := asInt(usage[inputKey]); ok {
 		cached := 0
-		if details := asMap(usage["prompt_tokens_details"]); details != nil {
+		if details := asMap(usage[inputKey+"_details"]); details != nil {
 			if v, ok := asInt(details["cached_tokens"]); ok {
 				cached = v
 			}
@@ -1006,7 +1011,7 @@ func parseOpenAIUsage(usage map[string]interface{}) usageSnapshot {
 		s.hasInput = true
 		s.hasCacheRead = true
 	}
-	if output, ok := asInt(usage["completion_tokens"]); ok {
+	if output, ok := asInt(usage[outputKey]); ok {
 		s.outputTokens = output
 		s.hasOutput = true
 	}
@@ -1056,6 +1061,9 @@ func (s usageSnapshot) apply(input, output, cacheRead, cacheWrite *int) {
 // 把 usage 放在 message.usage，message_delta 放在顶层 usage。
 func extractStreamUsage(event map[string]interface{}, isOpenAI bool) usageSnapshot {
 	if isOpenAI {
+		if response := asMap(event["response"]); response != nil && response["usage"] != nil {
+			return parseOpenAIUsage(asMap(response["usage"]))
+		}
 		return parseOpenAIUsage(asMap(event["usage"]))
 	}
 	usage := asMap(event["usage"])
@@ -1162,7 +1170,9 @@ type openAIToClaudeStream struct {
 	nextBlock        int
 	openBlock        int
 	textBlockOpen    bool
-	toolBlockByCall  map[int]int
+	pendingTools     map[int]*toolArguments
+	pendingBytes     int
+	maxToolBytes     int
 	stopReason       string
 	inputTokens      int
 	outputTokens     int
@@ -1172,8 +1182,8 @@ type openAIToClaudeStream struct {
 
 func newOpenAIToClaudeStream() *openAIToClaudeStream {
 	return &openAIToClaudeStream{
-		openBlock:       -1,
-		toolBlockByCall: map[int]int{},
+		openBlock:    -1,
+		pendingTools: make(map[int]*toolArguments), maxToolBytes: int(byteLimit("SWITCHAI_MAX_RESPONSE_MIB")),
 	}
 }
 
@@ -1240,6 +1250,45 @@ func (s *openAIToClaudeStream) textDeltaFrames(text string) []string {
 	return frames
 }
 
+type toolArguments struct {
+	id, name string
+	args     strings.Builder
+}
+
+// Chat can interleave deltas for multiple calls. Messages requires each block
+// to finish before starting the next, so flush calls in index order.
+func (s *openAIToClaudeStream) flushTools() []string {
+	if len(s.pendingTools) == 0 {
+		return nil
+	}
+	frames := s.closeOpenBlock()
+	indices := make([]int, 0, len(s.pendingTools))
+	for index := range s.pendingTools {
+		indices = append(indices, index)
+	}
+	sort.Ints(indices)
+	for _, index := range indices {
+		call := s.pendingTools[index]
+		if call.id == "" {
+			call.id = "toolu_" + uuid.NewString()
+		}
+		block := s.nextBlock
+		s.nextBlock++
+		frames = append(frames, anthropicSSEFrame("content_block_start", map[string]any{
+			"type": "content_block_start", "index": block, "content_block": map[string]any{"type": "tool_use", "id": call.id, "name": call.name, "input": map[string]any{}},
+		}))
+		if call.args.Len() > 0 {
+			frames = append(frames, anthropicSSEFrame("content_block_delta", map[string]any{
+				"type": "content_block_delta", "index": block, "delta": map[string]any{"type": "input_json_delta", "partial_json": call.args.String()},
+			}))
+		}
+		frames = append(frames, anthropicSSEFrame("content_block_stop", map[string]any{"type": "content_block_stop", "index": block}))
+	}
+	clear(s.pendingTools)
+	s.pendingBytes = 0
+	return frames
+}
+
 // Feed 处理一条 OpenAI SSE data payload，返回要写给客户端的 Anthropic SSE 帧。
 func (s *openAIToClaudeStream) Feed(data string) []string {
 	if s.finished {
@@ -1247,6 +1296,12 @@ func (s *openAIToClaudeStream) Feed(data string) []string {
 	}
 	var chunk map[string]interface{}
 	if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+		return nil
+	}
+	return s.feedChunk(chunk)
+}
+func (s *openAIToClaudeStream) feedChunk(chunk map[string]any) []string {
+	if s.finished {
 		return nil
 	}
 
@@ -1305,43 +1360,31 @@ func (s *openAIToClaudeStream) Feed(data string) []string {
 			callIndex = v
 		}
 		fn := asMap(call["function"])
-		block, exists := s.toolBlockByCall[callIndex]
-		if !exists {
-			frames = append(frames, s.closeOpenBlock()...)
-			block = s.nextBlock
-			s.nextBlock++
-			s.toolBlockByCall[callIndex] = block
-			s.openBlock = block
-			s.textBlockOpen = false
-			id := asString(call["id"])
-			if id == "" {
-				id = "toolu_" + uuid.NewString()
-			}
-			frames = append(frames, anthropicSSEFrame("content_block_start", map[string]interface{}{
-				"type":  "content_block_start",
-				"index": block,
-				"content_block": map[string]interface{}{
-					"type":  "tool_use",
-					"id":    id,
-					"name":  asString(fn["name"]),
-					"input": map[string]interface{}{},
-				},
-			}))
+		pending := s.pendingTools[callIndex]
+		if pending == nil {
+			pending = &toolArguments{}
+			s.pendingTools[callIndex] = pending
 		}
-		if args := asString(fn["arguments"]); args != "" {
-			frames = append(frames, anthropicSSEFrame("content_block_delta", map[string]interface{}{
-				"type":  "content_block_delta",
-				"index": block,
-				"delta": map[string]interface{}{"type": "input_json_delta", "partial_json": args},
-			}))
+		if id := asString(call["id"]); id != "" {
+			pending.id = id
 		}
+		if name := asString(fn["name"]); name != "" {
+			pending.name = name
+		}
+		args := asString(fn["arguments"])
+		s.pendingBytes += len(args) + len(asString(call["id"])) + len(asString(fn["name"]))
+		if s.pendingBytes > s.maxToolBytes || len(s.pendingTools) > 4096 {
+			s.finished = true
+			return append(frames, anthropicSSEFrame("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "tool arguments exceed configured limit"}}))
+		}
+		pending.args.WriteString(args)
 	}
-
 	if finishReason := choice["finish_reason"]; finishReason != nil {
 		if s.stopReason == "" {
 			s.stopReason = asString(finishReason)
 		}
 		frames = append(frames, s.closeOpenBlock()...)
+		frames = append(frames, s.flushTools()...)
 	}
 	return frames
 }
@@ -1353,6 +1396,7 @@ func (s *openAIToClaudeStream) Finish() []string {
 	}
 	frames := s.ensureStarted()
 	frames = append(frames, s.closeOpenBlock()...)
+	frames = append(frames, s.flushTools()...)
 	if !s.messageDeltaSent {
 		stopReason := s.stopReason
 		if stopReason == "" {
@@ -1466,6 +1510,12 @@ func (s *claudeToOpenAIStream) Feed(data string) []string {
 	}
 	var event map[string]interface{}
 	if err := json.Unmarshal([]byte(data), &event); err != nil {
+		return nil
+	}
+	return s.feedEvent(event)
+}
+func (s *claudeToOpenAIStream) feedEvent(event map[string]any) []string {
+	if s.finished {
 		return nil
 	}
 

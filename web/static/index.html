@@ -591,7 +591,7 @@
                 </div>
                 <div style="border-top: 1px solid #e2e8f0; padding-top: 15px; margin-top: 10px;">
                     <h4 style="margin-bottom: 10px; color: #4a5568;">模型映射</h4>
-                    <p style="font-size: 12px; color: #666; margin-bottom: 10px;">为每个用户侧模型名指定目标 provider 和实际模型名。勾选「启用兜底」后，主模型不可用（额度/限流/鉴权/5xx）时，本次请求自动切换一次。</p>
+                    <p style="font-size: 12px; color: #666; margin-bottom: 10px;">为每个用户侧模型名指定目标 provider 和实际模型名。开启兜底后，主模型不可用或明确拒绝图片时切换一次。主模型仅支持文本时，可勾选「含图直达兜底」并选择支持图片的备用模型。该选项也适用于历史消息和工具结果中的图片。</p>
                     <table id="mappingsTable" style="width: 100%; border-collapse: collapse;">
                         <thead>
                             <tr style="background: #f7fafc;">
@@ -1205,6 +1205,9 @@
                     <select class="mapping-fallback-model" style="width: 100%; padding: 6px;">
                         ${renderProviderModelOptions(fallbackProviderVal, fallbackModelVal, '-- 选择 --')}
                     </select>
+                    <label style="display:flex;align-items:center;gap:4px;margin-top:5px;font-size:12px;white-space:nowrap;">
+                        <input type="checkbox" class="mapping-image-route" style="width:auto" ${existing?.fallback_on_image ? 'checked' : ''}>含图直达兜底
+                    </label>
                 </td>
                 <td class="mapping-status" style="padding: 6px; border: 1px solid #e2e8f0; font-size: 11px; color: #666;"></td>
                 <td style="padding: 6px; border: 1px solid #e2e8f0; white-space: nowrap;">
@@ -1219,6 +1222,7 @@
             const fallbackEnabledInput = tr.querySelector('.mapping-fallback-enabled');
             const fallbackProviderSelect = tr.querySelector('.mapping-fallback-provider');
             const fallbackModelSelect = tr.querySelector('.mapping-fallback-model');
+            const imageRoute = tr.querySelector('.mapping-image-route');
             const statusCell = tr.querySelector('.mapping-status');
 
             // 兜底开关关闭时禁用兜底两列（保留已填值，方便下次勾选）
@@ -1226,6 +1230,8 @@
                 const on = fallbackEnabledInput.checked;
                 fallbackProviderSelect.disabled = !on;
                 fallbackModelSelect.disabled = !on;
+                imageRoute.disabled = !on;
+                if (!on) imageRoute.checked = false;
             }
             syncFallbackEnabledUI();
 
@@ -1236,8 +1242,17 @@
                 statusCell.innerHTML = `<span style="color: ${color};">${text}</span>`;
             }
 
-            async function autoSave() {
-                const keyId = document.getElementById('editKeyId').value;
+            // A fast change to the image route must follow the provider/model save.
+            const keyId = document.getElementById('editKeyId').value;
+            tr.dataset.keyId = keyId;
+            let saves = Promise.resolve();
+            tr._waitForSave = () => saves;
+            function autoSave() {
+                saves = saves.then(saveMapping, saveMapping);
+                return saves;
+            }
+            async function saveMapping() {
+                if (tr.dataset.deleting) return;
                 const userModel = userModelInput.value.trim();
                 const providerId = providerSelect.value;
                 const providerModel = modelSelect.value;
@@ -1266,6 +1281,7 @@
                     provider_id: providerId,
                     provider_model: providerModel,
                     fallback_enabled: fallbackEnabled,
+                    fallback_on_image: fallbackEnabled && imageRoute.checked,
                     fallback_provider_id: fallbackProviderId,
                     fallback_provider_model: fallbackProviderModel,
                 };
@@ -1280,7 +1296,7 @@
                         });
                         if (res.ok) {
                             showStatus('✓ 已保存', '#38a169');
-                            syncLocalMapping(tr.dataset.id, userModel, providerId, providerModel, fallbackEnabled, fallbackProviderId, fallbackProviderModel);
+                            syncLocalMapping(keyId, tr.dataset.id, userModel, providerId, providerModel, fallbackEnabled, fallbackProviderId, fallbackProviderModel, payload.fallback_on_image);
                             setTimeout(() => { if (statusCell.textContent.includes('已保存')) showStatus('', '#666'); }, 1500);
                         } else {
                             const err = await res.json().catch(() => ({}));
@@ -1297,7 +1313,7 @@
                             const created = await res.json();
                             tr.dataset.id = created.id; // 标记为已保存，下次修改会 PUT
                             showStatus('✓ 已保存', '#38a169');
-                            syncLocalMapping(created.id, userModel, providerId, providerModel, fallbackEnabled, fallbackProviderId, fallbackProviderModel);
+                            addLocalMapping(keyId, created);
                             setTimeout(() => { if (statusCell.textContent.includes('已保存')) showStatus('', '#666'); }, 1500);
                         } else {
                             const err = await res.json().catch(() => ({}));
@@ -1323,6 +1339,7 @@
                 autoSave();
             });
             fallbackModelSelect.addEventListener('change', autoSave);
+            imageRoute.addEventListener('change', autoSave);
             providerSelect.addEventListener('change', function() {
                 modelSelect.innerHTML = renderProviderModelOptions(this.value, '');
                 // 选择供应商后模型下拉只是列出了选项，浏览器不会触发它的 change，
@@ -1361,6 +1378,9 @@
             const modelSel = tr.querySelector('.mapping-fallback-model');
             if (!enabled || !providerSel || !modelSel) return;
             enabled.checked = false;
+            const imageRoute = tr.querySelector('.mapping-image-route');
+            imageRoute.checked = false;
+            imageRoute.disabled = true;
             providerSel.value = '';
             modelSel.innerHTML = renderProviderModelOptions('', '', '-- 选择 --');
             providerSel.disabled = true;
@@ -1370,8 +1390,7 @@
 
         // syncLocalMapping 把当前会话内的 serverKeys 对应 mapping 同步成最新值，
         // 避免关闭弹窗再打开、或马上点"测试"时仍读到旧数据。
-        function syncLocalMapping(mappingID, userModel, providerID, providerModel, fallbackEnabled, fallbackProviderID, fallbackProviderModel) {
-            const keyId = document.getElementById('editKeyId').value;
+        function syncLocalMapping(keyId, mappingID, userModel, providerID, providerModel, fallbackEnabled, fallbackProviderID, fallbackProviderModel, fallbackOnImage) {
             const k = serverKeys.find(x => x.id === keyId);
             if (!k) return;
             const m = (k.mappings || []).find(x => x.id === mappingID);
@@ -1380,6 +1399,7 @@
                 m.provider_id = providerID;
                 m.provider_model = providerModel;
                 m.fallback_enabled = !!fallbackEnabled;
+                m.fallback_on_image = !!fallbackOnImage;
                 m.fallback_provider_id = fallbackProviderID || '';
                 m.fallback_provider_model = fallbackProviderModel || '';
             }
@@ -1387,8 +1407,7 @@
         }
 
         // addLocalMapping / removeLocalMapping 同步新建/删除后的本地状态。
-        function addLocalMapping(m) {
-            const keyId = document.getElementById('editKeyId').value;
+        function addLocalMapping(keyId, m) {
             const k = serverKeys.find(x => x.id === keyId);
             if (!k) return;
             if (!k.mappings) k.mappings = [];
@@ -1396,8 +1415,7 @@
             populateTestModelDropdown();
         }
 
-        function removeLocalMapping(mappingID) {
-            const keyId = document.getElementById('editKeyId').value;
+        function removeLocalMapping(keyId, mappingID) {
             const k = serverKeys.find(x => x.id === keyId);
             if (!k || !k.mappings) return;
             k.mappings = k.mappings.filter(m => m.id !== mappingID);
@@ -1406,18 +1424,23 @@
 
         // deleteMappingRow 立即删除（不需点 Save）
         async function deleteMappingRow(tr) {
-            const keyId = document.getElementById('editKeyId').value;
+            if (tr.dataset.deleting) return;
+            tr.dataset.deleting = '1';
+            const keyId = tr.dataset.keyId;
+            await tr._waitForSave();
             const mappingId = tr.dataset.id;
             if (mappingId) {
                 try {
                     const res = await fetch(`/api/server-keys/${keyId}/mappings/${mappingId}`, { method: 'DELETE' });
                     if (!res.ok) {
                         const err = await res.json().catch(() => ({}));
+                        delete tr.dataset.deleting;
                         alert('删除失败: ' + (err.error || '未知错误'));
                         return;
                     }
-                    removeLocalMapping(mappingId);
+                    removeLocalMapping(keyId, mappingId);
                 } catch (err) {
+                    delete tr.dataset.deleting;
                     alert('删除失败: ' + err.message);
                     return;
                 }
@@ -1925,7 +1948,12 @@
 
         async function deleteProvider(id) {
             if (!confirm('确定要删除这个提供商吗？')) return;
-            await fetch(`/api/providers/${id}`, { method: 'DELETE' });
+            const response = await fetch(`/api/providers/${id}`, { method: 'DELETE' });
+            if (!response.ok) {
+                const err = await response.json().catch(() => ({}));
+                alert(err.error || '删除失败');
+                return;
+            }
             await loadProviders();
         }
 

@@ -99,15 +99,13 @@ var (
 	clients   map[*websocket.Conn]bool
 	clientsMu sync.RWMutex
 
-	// 首页缓存
-	homeCache      []RequestRecord
-	homeCacheMu    sync.RWMutex
-	homeCacheSize  = 20 // 首页缓存大小
-	homeCacheTotal int  // 缓存时的总记录数
+	writeMu sync.Mutex
 )
 
 type History struct {
 	quitChan chan struct{}
+	done     chan struct{}
+	stop     sync.Once
 }
 
 func Init() error {
@@ -119,11 +117,12 @@ func Init() error {
 
 	dbPath := filepath.Join(dataDir, "history.db")
 	var err error
-	db, err = sql.Open("sqlite", dbPath)
+	db, err = sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		return err
 	}
 
+	db.SetMaxOpenConns(1)
 	// Create table and index
 	if err := initDB(); err != nil {
 		db.Close()
@@ -134,90 +133,15 @@ func Init() error {
 	populateFilterValues()
 
 	history = &History{
-		quitChan: make(chan struct{}),
+		quitChan: make(chan struct{}), done: make(chan struct{}),
 	}
 	broadcast = make(chan RequestRecord, 1000)
 	clients = make(map[*websocket.Conn]bool)
-
-	// 加载首页缓存
-	loadHomeCache()
 
 	// Start broadcast goroutine
 	go history.handleBroadcast()
 
 	return nil
-}
-
-// loadHomeCache 加载首页缓存
-func loadHomeCache() {
-	homeCacheMu.Lock()
-	defer homeCacheMu.Unlock()
-
-	rows, err := db.Query(`
-		SELECT id, timestamp, method, path, client_ip, key_id, provider, model, user_model,
-			status_code, duration_ms, request_body, response_body, request_headers, response_headers,
-			request_size, response_size, input_tokens, output_tokens,
-			cache_read_tokens, cache_write_tokens, total_tokens, retry_count
-		FROM history ORDER BY timestamp DESC LIMIT ?`, homeCacheSize)
-	if err != nil {
-		logger.Error("Failed to load home cache: %v", err)
-		return
-	}
-	defer rows.Close()
-
-	homeCache = nil
-	for rows.Next() {
-		var r RequestRecord
-		var timestamp int64
-		var reqHeaders, respHeaders sql.NullString
-		var method, path, clientIP, keyID, provider, model, userModel sql.NullString
-		var statusCode, durationMs, inputTokens, outputTokens sql.NullInt64
-		var cacheReadTokens, cacheWriteTokens, totalTokens sql.NullInt64
-		var requestBody, responseBody sql.NullString
-		var requestSize, responseSize sql.NullInt64
-
-		err := rows.Scan(&r.ID, &timestamp, &method, &path, &clientIP, &keyID, &provider, &model, &userModel,
-			&statusCode, &durationMs, &requestBody, &responseBody, &reqHeaders, &respHeaders,
-			&requestSize, &responseSize, &inputTokens, &outputTokens,
-			&cacheReadTokens, &cacheWriteTokens, &totalTokens, &r.RetryCount)
-		if err != nil {
-			logger.Error("Failed to scan cache record: %v", err)
-			continue
-		}
-
-		r.Timestamp = time.Unix(0, timestamp)
-		r.Method = method.String
-		r.Path = path.String
-		r.ClientIP = clientIP.String
-		r.KeyID = keyID.String
-		r.Provider = provider.String
-		r.Model = model.String
-		r.UserModel = userModel.String
-		r.StatusCode = int(statusCode.Int64)
-		r.Duration = durationMs.Int64
-		r.RequestBody = requestBody.String
-		r.ResponseBody = responseBody.String
-		r.RequestSize = requestSize.Int64
-		r.ResponseSize = responseSize.Int64
-		r.InputTokens = int(inputTokens.Int64)
-		r.OutputTokens = int(outputTokens.Int64)
-		r.CacheReadTokens = int(cacheReadTokens.Int64)
-		r.CacheWriteTokens = int(cacheWriteTokens.Int64)
-		r.TotalTokens = int(totalTokens.Int64)
-
-		if reqHeaders.Valid {
-			json.Unmarshal([]byte(reqHeaders.String), &r.RequestHeaders)
-		}
-		if respHeaders.Valid {
-			json.Unmarshal([]byte(respHeaders.String), &r.ResponseHeaders)
-		}
-
-		homeCache = append(homeCache, r)
-	}
-
-	// 获取缓存时的总记录数
-	db.QueryRow("SELECT COUNT(*) FROM history").Scan(&homeCacheTotal)
-	logger.Info("Home cache loaded: %d records, total: %d", len(homeCache), homeCacheTotal)
 }
 
 func initDB() error {
@@ -280,70 +204,27 @@ func filterPairs(record RequestRecord) [][2]string {
 	}
 }
 
-func recordFilterValues(record RequestRecord) {
-	for _, pair := range filterPairs(record) {
-		if pair[1] == "" {
-			continue
-		}
-		if _, err := db.Exec(`INSERT OR IGNORE INTO history_filter_values (kind, value) VALUES (?, ?)`,
-			pair[0], pair[1]); err != nil {
-			logger.Error("Failed to record filter value %s=%s: %v", pair[0], pair[1], err)
-		}
-	}
-}
-
-// populateFilterValues 只在筛选项字典为空时执行一次全表回填，
-// 避免每次打开日志页都对 history 大表做 DISTINCT 扫描。
+// Backfill inside one transaction, using the same connection even on old databases.
 func populateFilterValues() {
 	var count int
-	if err := db.QueryRow("SELECT COUNT(*) FROM history_filter_values").Scan(&count); err != nil {
-		logger.Error("Failed to count filter values: %v", err)
+	if err := db.QueryRow("SELECT count(*) FROM history_filter_values").Scan(&count); err != nil || count > 0 {
 		return
 	}
-	if count > 0 {
-		return
-	}
-
-	rows, err := db.Query(`SELECT user_model, model, provider, key_id, client_ip FROM history`)
-	if err != nil {
-		logger.Error("Failed to load filter values: %v", err)
-		return
-	}
-	defer rows.Close()
-
 	tx, err := db.Begin()
 	if err != nil {
-		logger.Error("Failed to begin filter values tx: %v", err)
+		logger.Error("filter backfill: %v", err)
 		return
 	}
 	defer tx.Rollback()
-	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO history_filter_values (kind, value) VALUES (?, ?)`)
-	if err != nil {
-		logger.Error("Failed to prepare filter values insert: %v", err)
-		return
-	}
-	defer stmt.Close()
-
-	for rows.Next() {
-		var userModel, model, provider, keyID, clientIP sql.NullString
-		if err := rows.Scan(&userModel, &model, &provider, &keyID, &clientIP); err != nil {
-			continue
-		}
-		values := [][2]string{
-			{"user_model", userModel.String},
-			{"model", model.String},
-			{"provider", provider.String},
-			{"key_id", keyID.String},
-			{"client_ip", clientIP.String},
-		}
-		for _, pair := range values {
-			if pair[1] != "" {
-				stmt.Exec(pair[0], pair[1])
-			}
+	for _, pair := range filterPairs(RequestRecord{}) {
+		col := pair[0]
+		if _, err = tx.Exec("INSERT OR IGNORE INTO history_filter_values(kind,value) SELECT ?, "+col+" FROM history WHERE "+col+"<>''", col); err != nil {
+			logger.Error("filter backfill: %v", err)
+			return
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		logger.Error("Failed to commit filter values: %v", err)
+		logger.Error("filter backfill: %v", err)
 	}
 }
 
@@ -375,47 +256,26 @@ func GetFilterOptions() FilterOptions {
 	}
 }
 
-// cleanupOldRecords 删除超过1000条的旧数据
-func cleanupOldRecords() {
-	const maxRecords = 1000
-
-	var count int
-	err := db.QueryRow("SELECT COUNT(*) FROM history").Scan(&count)
-	if err != nil {
-		logger.Error("Failed to count history records: %v", err)
-		return
-	}
-
-	if count > maxRecords {
-		// 计算需要删除的数量
-		deleteCount := count - maxRecords
-		// 删除最老的记录（按时间戳升序，删除最早的）
-		_, err := db.Exec(`
-			DELETE FROM history WHERE id IN (
-				SELECT id FROM history ORDER BY timestamp ASC LIMIT ?
-			)`, deleteCount)
-		if err != nil {
-			logger.Error("Failed to cleanup old history records: %v", err)
-		} else {
-			logger.Info("Cleaned up %d old history records", deleteCount)
-		}
-	}
-}
-
 func Shutdown() {
 	if history == nil {
 		return
 	}
-	close(history.quitChan)
-	if db != nil {
-		db.Close()
-	}
+	history.stop.Do(func() { close(history.quitChan); <-history.done; db.Close() })
 }
 
+// Serialize initial and incremental writes to each history socket.
 func AddClient(conn *websocket.Conn) {
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	records, total := GetRecordsSummary(1, 20, RecordFilters{})
+	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.WriteJSON(gin.H{"type": "history", "records": records, "total": total}); err != nil {
+		conn.Close()
+		return
+	}
 	clientsMu.Lock()
-	defer clientsMu.Unlock()
 	clients[conn] = true
+	clientsMu.Unlock()
 }
 
 func RemoveClient(conn *websocket.Conn) {
@@ -426,18 +286,28 @@ func RemoveClient(conn *websocket.Conn) {
 }
 
 func (h *History) handleBroadcast() {
-	for record := range broadcast {
-		clientsMu.RLock()
-		msg := buildBroadcastMessage(record)
-		for client := range clients {
-			err := client.WriteJSON(msg)
-			if err != nil {
-				logger.Error("WebSocket write error: %v", err)
-				client.Close()
-				delete(clients, client)
+	defer close(h.done)
+	for {
+		select {
+		case <-h.quitChan:
+			return
+		case record := <-broadcast:
+			writeMu.Lock()
+			clientsMu.RLock()
+			sockets := make([]*websocket.Conn, 0, len(clients))
+			for c := range clients {
+				sockets = append(sockets, c)
 			}
+			clientsMu.RUnlock()
+			msg := buildBroadcastMessage(record)
+			for _, c := range sockets {
+				c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if err := c.WriteJSON(msg); err != nil {
+					RemoveClient(c)
+				}
+			}
+			writeMu.Unlock()
 		}
-		clientsMu.RUnlock()
 	}
 }
 
@@ -465,30 +335,66 @@ func buildBroadcastMessage(record RequestRecord) gin.H {
 	}
 }
 
-// BroadcastRecord 从外部包广播记录到历史 WebSocket 客户端
-func BroadcastRecord(providerID, providerName, model, userModel string, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int, duration int64, timestamp time.Time, keyID, clientIP string) {
-	record := RequestRecord{
-		ID:               "",
-		Timestamp:        timestamp,
-		Method:           "",
-		Path:             "",
-		ClientIP:         clientIP,
-		KeyID:            keyID,
-		Provider:         providerName,
-		Model:            model,
-		UserModel:        userModel,
-		StatusCode:       0,
-		Duration:         duration,
-		InputTokens:      inputTokens,
-		OutputTokens:     outputTokens,
-		CacheReadTokens:  cacheReadTokens,
-		CacheWriteTokens: cacheWriteTokens,
-		TotalTokens:      inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
+// Store a small allowlist. Apply it to old records on read as well.
+func safeHeaders(v any) any {
+	if v == nil {
+		return nil
 	}
-	broadcast <- record
+	data, _ := json.Marshal(v)
+	var headers map[string]any
+	if json.Unmarshal(data, &headers) != nil {
+		return nil
+	}
+	for k := range headers {
+		switch strings.ToLower(k) {
+		case "content-type", "user-agent", "accept", "content-length", "anthropic-version", "x-request-id", "request-id":
+		default:
+			delete(headers, k)
+		}
+	}
+	return headers
 }
 
+const MaxStoredBody = 4 << 20
+const OmittedBody = "[body omitted: exceeds history limit]"
+
 func AddRecord(record RequestRecord) {
+	if db == nil {
+		return
+	}
+	record.RequestHeaders = safeHeaders(record.RequestHeaders)
+	record.ResponseHeaders = safeHeaders(record.ResponseHeaders)
+	if len(record.RequestBody) > MaxStoredBody {
+		record.RequestBody = OmittedBody
+	}
+	if len(record.ResponseBody) > MaxStoredBody {
+		record.ResponseBody = OmittedBody
+	}
+	if err := persist(record); err != nil {
+		logger.Error("history write request_id=%s: %v", record.ID, err)
+		return
+	}
+	clientsMu.RLock()
+	active := len(clients) > 0
+	clientsMu.RUnlock()
+	if !active {
+		return
+	}
+	record.RequestBody, record.ResponseBody = "", ""
+	record.RequestHeaders, record.ResponseHeaders = nil, nil
+	select {
+	case broadcast <- record:
+	default:
+		logger.Info("history notifications full; refresh to load persisted records")
+	}
+}
+
+func persist(record RequestRecord) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	// Insert into SQLite
 	var reqHeaders, respHeaders string
 	if record.RequestHeaders != nil {
@@ -500,7 +406,7 @@ func AddRecord(record RequestRecord) {
 		respHeaders = string(b)
 	}
 
-	_, err := db.Exec(`
+	_, err = tx.Exec(`
 		INSERT INTO history (id, timestamp, method, path, client_ip, key_id, provider, model, user_model,
 			status_code, duration_ms, request_body, response_body, request_headers, response_headers,
 			request_size, response_size, input_tokens, output_tokens,
@@ -512,56 +418,20 @@ func AddRecord(record RequestRecord) {
 		record.RequestSize, record.ResponseSize, record.InputTokens, record.OutputTokens,
 		record.CacheReadTokens, record.CacheWriteTokens, record.TotalTokens, record.RetryCount)
 	if err != nil {
-		logger.Error("Failed to insert history record: %v", err)
+		return err
 	}
-
-	recordFilterValues(record)
-
-	// Cleanup old records if exceeds 1000
-	cleanupOldRecords()
-
-	// 更新首页缓存：头部插入新记录
-	updateHomeCache(record)
-
-	// Broadcast to WebSocket clients
-	go func(r RequestRecord) {
-		broadcast <- r
-	}(record)
-
-	logger.Info("[%s] %s %s | %s | %s | %d | %dms | in:%d out:%d cacheR:%d cacheW:%d",
-		record.Method, record.Path, record.ClientIP, record.Provider, record.Model,
-		record.StatusCode, record.Duration, record.InputTokens, record.OutputTokens,
-		record.CacheReadTokens, record.CacheWriteTokens)
-}
-
-// updateHomeCache 更新首页缓存，头部插入新记录
-func updateHomeCache(record RequestRecord) {
-	homeCacheMu.Lock()
-	defer homeCacheMu.Unlock()
-
-	// 头部插入新记录
-	newCache := make([]RequestRecord, 0, homeCacheSize)
-	newCache = append(newCache, record)
-	// 追加原有缓存（保留前 homeCacheSize-1 条）
-	for i := 0; i < len(homeCache) && len(newCache) < homeCacheSize; i++ {
-		newCache = append(newCache, homeCache[i])
+	for _, pair := range filterPairs(record) {
+		if pair[1] == "" {
+			continue
+		}
+		if _, err = tx.Exec("INSERT OR IGNORE INTO history_filter_values(kind,value) VALUES(?,?)", pair[0], pair[1]); err != nil {
+			return err
+		}
 	}
-	homeCache = newCache
-	homeCacheTotal++
-}
-
-// getHomeCache 返回缓存的副本
-func getHomeCache() ([]RequestRecord, int) {
-	homeCacheMu.RLock()
-	defer homeCacheMu.RUnlock()
-
-	if homeCache == nil {
-		return []RequestRecord{}, 0
+	if _, err = tx.Exec("DELETE FROM history WHERE rowid IN (SELECT rowid FROM history ORDER BY timestamp DESC, rowid DESC LIMIT -1 OFFSET 1000)"); err != nil {
+		return err
 	}
-	// 返回副本避免并发问题
-	cacheCopy := make([]RequestRecord, len(homeCache))
-	copy(cacheCopy, homeCache)
-	return cacheCopy, homeCacheTotal
+	return tx.Commit()
 }
 
 // RecordSummary 列表展示用的精简记录
@@ -609,7 +479,7 @@ func GetRecords(page, pageSize int) ([]RequestRecord, int) {
 			status_code, duration_ms, request_body, response_body, request_headers, response_headers,
 			request_size, response_size, input_tokens, output_tokens,
 			cache_read_tokens, cache_write_tokens, total_tokens, retry_count
-		FROM history ORDER BY timestamp DESC LIMIT ? OFFSET ?`, pageSize, offset)
+		FROM history ORDER BY timestamp DESC, rowid DESC LIMIT ? OFFSET ?`, pageSize, offset)
 	if err != nil {
 		logger.Error("Failed to query records: %v", err)
 		return []RequestRecord{}, 0
@@ -658,9 +528,11 @@ func GetRecords(page, pageSize int) ([]RequestRecord, int) {
 
 		if reqHeaders.Valid {
 			json.Unmarshal([]byte(reqHeaders.String), &r.RequestHeaders)
+			r.RequestHeaders = safeHeaders(r.RequestHeaders)
 		}
 		if respHeaders.Valid {
 			json.Unmarshal([]byte(respHeaders.String), &r.ResponseHeaders)
+			r.ResponseHeaders = safeHeaders(r.ResponseHeaders)
 		}
 
 		records = append(records, r)
@@ -670,45 +542,13 @@ func GetRecords(page, pageSize int) ([]RequestRecord, int) {
 }
 
 // GetRecordsSummary 获取精简的记录列表（不含 request_body、response_body 等大字段）。
-// filters 非空时直接查库并做 COUNT；无筛选且第一页时走内存首页缓存。
+// 直接读取有索引的摘要列，避免完整正文驻留内存和缓存计数漂移。
 func GetRecordsSummary(page, pageSize int, filters RecordFilters) ([]RecordSummary, int) {
 	if page < 1 {
 		page = 1
 	}
 	if pageSize < 1 || pageSize > 100 {
 		pageSize = 20
-	}
-
-	// 第1页、无筛选且请求大小不超过缓存大小时，使用缓存
-	if filters.empty() && page == 1 && pageSize <= homeCacheSize {
-		homeCacheMu.RLock()
-		defer homeCacheMu.RUnlock()
-
-		summaries := make([]RecordSummary, 0, len(homeCache))
-		for _, r := range homeCache {
-			summaries = append(summaries, RecordSummary{
-				ID:               r.ID,
-				Timestamp:        r.Timestamp,
-				Method:           r.Method,
-				Path:             r.Path,
-				ClientIP:         r.ClientIP,
-				KeyID:            r.KeyID,
-				Provider:         r.Provider,
-				Model:            r.Model,
-				UserModel:        r.UserModel,
-				StatusCode:       r.StatusCode,
-				Duration:         r.Duration,
-				RequestSize:      r.RequestSize,
-				ResponseSize:     r.ResponseSize,
-				InputTokens:      r.InputTokens,
-				OutputTokens:     r.OutputTokens,
-				CacheReadTokens:  r.CacheReadTokens,
-				CacheWriteTokens: r.CacheWriteTokens,
-				TotalTokens:      r.TotalTokens,
-				RetryCount:       r.RetryCount,
-			})
-		}
-		return summaries, homeCacheTotal
 	}
 
 	where, filterArgs := filters.whereClause()
@@ -729,7 +569,7 @@ func GetRecordsSummary(page, pageSize int, filters RecordFilters) ([]RecordSumma
 		SELECT id, timestamp, method, path, client_ip, key_id, provider, model, user_model,
 			status_code, duration_ms, request_size, response_size,
 			input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, retry_count
-		FROM history`+where+` ORDER BY timestamp DESC LIMIT ? OFFSET ?`, queryArgs...)
+		FROM history`+where+` ORDER BY timestamp DESC, rowid DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
 		logger.Error("Failed to query records: %v", err)
 		return []RecordSummary{}, 0
@@ -823,9 +663,11 @@ func GetRecord(id string) *RequestRecord {
 
 	if reqHeaders.Valid {
 		json.Unmarshal([]byte(reqHeaders.String), &r.RequestHeaders)
+		r.RequestHeaders = safeHeaders(r.RequestHeaders)
 	}
 	if respHeaders.Valid {
 		json.Unmarshal([]byte(respHeaders.String), &r.ResponseHeaders)
+		r.ResponseHeaders = safeHeaders(r.ResponseHeaders)
 	}
 
 	return &r

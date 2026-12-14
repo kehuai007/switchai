@@ -1,0 +1,328 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"switchai/config"
+	"switchai/history"
+	"switchai/quota"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	jsoniter "github.com/json-iterator/go"
+)
+
+// Keep the caller's JSON immutable. Each target gets its own top-level fields.
+type gatewayInput struct {
+	payload map[string]any
+	images  int
+	stream  bool
+}
+
+func decodeJSON(b []byte, v any) error {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return errors.New("trailing data in JSON")
+	}
+	return nil
+}
+
+func imageBlocks(content any) int {
+	n := 0
+	for _, item := range asSlice(content) {
+		part := asMap(item)
+		switch asString(part["type"]) {
+		case "image", "image_url", "input_image":
+			n++
+		case "tool_result", "message", "":
+			n += imageBlocks(part["content"])
+		}
+	}
+	return n
+}
+
+// Decode from the original bytes. json.Decoder would grow another full copy
+// of the request before parsing it. Keep standard validation and exact numbers.
+var inputJSON = jsoniter.Config{UseNumber: true}.Froze()
+
+func parseInput(b []byte) (*gatewayInput, error) {
+	in := &gatewayInput{}
+	if !json.Valid(b) || inputJSON.Unmarshal(b, &in.payload) != nil || in.payload == nil {
+		return nil, errors.New("expected a JSON object")
+	}
+	in.stream, _ = in.payload["stream"].(bool)
+	in.images = imageBlocks(in.payload["messages"]) + imageBlocks(in.payload["input"])
+	return in, nil
+}
+
+var errImageConversion = errors.New("image cannot be represented by target protocol; use a base64 image with media type or a URL")
+var errEndpoint = errors.New("endpoint not supported by this provider")
+
+func endpointSupported(path string, p *config.Provider) bool {
+	switch path {
+	case "/v1/messages", "/v1/chat/completions":
+		return true
+	case "/v1/messages/count_tokens":
+		return !p.IsOpenAIFormat
+	case "/v1/responses":
+		return p.IsOpenAIFormat
+	}
+	return false
+}
+
+func prepareBody(in *gatewayInput, path string, p *config.Provider, model string, openAI bool) ([]byte, error) {
+	if !endpointSupported(path, p) {
+		return nil, errEndpoint
+	}
+	body := maps.Clone(in.payload)
+	body["model"] = model
+	if path != "/v1/responses" && path != "/v1/messages/count_tokens" {
+		switch {
+		case openAI && !p.IsOpenAIFormat:
+			body = convertOpenAIToClaudeRequest(body)
+		case !openAI && p.IsOpenAIFormat:
+			body = convertClaudeToOpenAI(body)
+		}
+		if p.IsOpenAIFormat != openAI && imageBlocks(body["messages"]) != in.images {
+			return nil, errImageConversion
+		}
+		if oc := asMap(body["output_config"]); oc != nil {
+			body["output_config"] = maps.Clone(oc)
+		}
+		applyToolReasoningCompat(body, model, p.IsOpenAIFormat)
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	thinking := asString(asMap(body["thinking"])["type"])
+	if path == "/v1/messages" && !p.IsOpenAIFormat && strings.HasPrefix(strings.ToLower(model), "deepseek-") &&
+		(thinking == "enabled" || thinking == "adaptive") && bytes.Contains(raw, []byte(`"tool_use"`)) {
+		if patched, ok := quoteForeignToolHistory(raw); ok {
+			raw = patched
+		}
+	}
+	return raw, nil
+}
+
+func buildUpstreamRequest(c *gin.Context, original []byte, p *config.Provider, model string, openAI bool, id string) (*http.Request, []byte, string, error) {
+	in, _ := c.Value("gateway.input").(*gatewayInput)
+	if in == nil {
+		var err error
+		in, err = parseInput(original)
+		if err != nil {
+			return nil, nil, "", err
+		}
+	}
+	path := c.Request.URL.Path
+	raw, err := prepareBody(in, path, p, model, openAI)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	endpoint := strings.TrimPrefix(path, "/v1")
+	if path == "/v1/messages" || path == "/v1/chat/completions" {
+		if p.IsOpenAIFormat {
+			endpoint = "/chat/completions"
+		} else {
+			endpoint = "/messages"
+		}
+	}
+	base := strings.TrimRight(p.BaseURL, "/")
+	if i := strings.Index(base, "/v1/"); i >= 0 {
+		base = base[:i+3]
+	}
+	target := config.BuildProviderURL(base, endpoint)
+	req, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, target, bytes.NewReader(raw))
+	if err != nil {
+		return nil, nil, "", err
+	}
+	req.URL.RawQuery = c.Request.URL.RawQuery
+	req.Header = c.Request.Header.Clone()
+	for _, k := range []string{"Authorization", "X-Api-Key", "Cookie", "Content-Length", "Accept-Encoding", "Proxy-Authorization", "Connection", "Transfer-Encoding"} {
+		req.Header.Del(k)
+	}
+	if p.IsOpenAIFormat {
+		req.Header.Del("Anthropic-Version")
+		req.Header.Del("Anthropic-Beta")
+	} else if req.Header.Get("Anthropic-Version") == "" {
+		req.Header.Set("Anthropic-Version", "2023-06-01")
+	}
+	req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Request-Id", id)
+	return req, raw, historyBody(raw), nil
+}
+
+func historyBody(b []byte) string {
+	if len(b) > history.MaxStoredBody {
+		return history.OmittedBody
+	}
+	return string(b)
+}
+
+var stripQuotes = strings.NewReplacer("'", "", "\"", "", "`", "")
+
+// Only explicit modality errors may cause a 400/422 fallback. Never inspect
+// generated text, user prompts or unstructured successful responses.
+func classifyError(data []byte) (failed, unsupportedImage bool) {
+	var envelope struct {
+		Error   json.RawMessage `json:"error"`
+		Message string          `json:"message"`
+		Detail  string          `json:"detail"`
+		Type    string          `json:"type"`
+	}
+	if json.Unmarshal(data, &envelope) != nil {
+		return false, false
+	}
+	failed = len(envelope.Error) > 0 && string(envelope.Error) != "null" || envelope.Type == "error"
+	var e struct{ Code, Type, Message string }
+	if failed && json.Unmarshal(envelope.Error, &e) != nil {
+		_ = json.Unmarshal(envelope.Error, &e.Message)
+	}
+	for _, code := range []string{e.Code, e.Type} {
+		switch strings.ToLower(code) {
+		case "unsupported_image_input", "image_input_not_supported", "vision_not_supported", "model_does_not_support_images":
+			return true, true
+		}
+	}
+	if !failed && envelope.Message == "" && envelope.Detail == "" {
+		return false, false
+	}
+	msg := strings.ToLower(strings.Join([]string{e.Message, envelope.Message, envelope.Detail}, " "))
+	for _, bad := range []string{"too large", "too many", "invalid image", "invalid base64", "image format", "file format", "media type", "mime type", "image size", "图片格式", "图片大小", "图片过大", "图片数量"} {
+		if strings.Contains(msg, bad) {
+			return failed, false
+		}
+	}
+	msg = stripQuotes.Replace(msg)
+	for _, needle := range []string{
+		"unsupported content type: image_url", "unsupported content type: input_image", "unsupported image input",
+		"model only supports text input", "model only accepts text", "does not support image", "doesnt support image", "does not support vision", "does not support multimodal",
+		"image input is not supported", "image inputs are not supported", "images are not supported",
+		"image_url is only supported by", "image_url is not supported", "does not support visual", "does not support input_image",
+		"not a vision model", "does not support the image", "image input not supported", "model does not accept image",
+		"不支持输入图片", "不支持图片", "不支持图像", "不支持视觉", "不支持多模态", "仅支持纯文本",
+	} {
+		if strings.Contains(msg, needle) {
+			return failed, true
+		}
+	}
+	return failed, false
+}
+
+func quotaBlocked(p *config.Provider) (bool, quota.BlockInfo) {
+	threshold := p.QuotaBlockThreshold
+	if threshold <= 0 {
+		threshold = 99
+	}
+	return quota.IsBlocked(p.ID, float64(threshold))
+}
+
+func retryDelay(ctx context.Context, attempt int) error {
+	select {
+	case <-time.After(time.Second * time.Duration(attempt)):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+var upstreamClient = func() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 3 * time.Minute
+	return &http.Client{Transport: tr}
+}()
+
+func byteLimit(key string) int64 {
+	if n, err := strconv.ParseInt(os.Getenv(key), 10, 64); err == nil && n > 0 && n <= 4096 {
+		return n << 20
+	}
+	return 64 << 20
+}
+
+type responseBuffer struct {
+	*bytes.Reader
+	data []byte
+}
+
+func (*responseBuffer) Close() error { return nil }
+
+type streamBody struct {
+	io.Reader
+	io.Closer
+}
+
+// Peek only until the first event. Replay the exact bytes if we keep this stream.
+func firstStreamError(resp *http.Response) (bool, bool) {
+	r := bufio.NewReaderSize(resp.Body, 64<<10)
+	var prefix bytes.Buffer
+	defer func() { resp.Body = &streamBody{io.MultiReader(&prefix, r), resp.Body} }()
+	for prefix.Len() < 64<<10 {
+		line, err := r.ReadSlice('\n')
+		prefix.Write(line)
+		if err != nil && err != io.EOF {
+			return false, false
+		}
+		if data, ok := sseDataPayload(string(line)); ok {
+			if data == "" {
+				return false, false
+			}
+			if strings.Contains(data, `"ping"`) {
+				var metadata struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal([]byte(data), &metadata) == nil && metadata.Type == "ping" {
+					continue
+				}
+			}
+			return classifyError([]byte(data))
+		}
+		if err != nil {
+			return false, false
+		}
+	}
+	return false, false
+}
+
+func inspectAttempt(a *proxyAttempt, hasImages bool) {
+	if a.err != nil || a.resp == nil {
+		return
+	}
+	resp := a.resp
+	var failed, unsupported bool
+	if body, ok := resp.Body.(*responseBuffer); ok {
+		failed, unsupported = classifyError(body.data)
+		if failed && resp.StatusCode == 200 {
+			resp.StatusCode = http.StatusBadGateway
+			a.embeddedError = true
+		}
+	} else if hasImages && resp.StatusCode == 200 {
+		failed, unsupported = firstStreamError(resp)
+		a.embeddedError = failed
+	}
+	a.imageRejected = hasImages && unsupported && (a.embeddedError || resp.StatusCode == 400 || resp.StatusCode == 422)
+}
+
+func attemptReason(a proxyAttempt) string {
+	if a.err != nil {
+		return "request_failed"
+	}
+	if a.imageRejected {
+		return "image_unsupported"
+	}
+	return fmt.Sprintf("http_%d", a.resp.StatusCode)
+}

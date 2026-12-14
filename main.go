@@ -191,24 +191,17 @@ func startServer(port string) {
 	logger.Info("Shutting down server...")
 	fmt.Println("\n🛑 正在关闭服务器...")
 
-	// 关闭数据库连接
-	config.Shutdown()
-
-	// 立即保存统计数据
-	quota.Shutdown()
-	stats.Shutdown()
-
-	// 关闭历史记录后台保存
-	history.Shutdown()
-
-	// 优雅关闭服务器
+	// Drain requests before closing the stores they use for accounting.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		logger.Error("Server forced to shutdown: %v", err)
-		log.Fatal("Server forced to shutdown:", err)
+		_ = srv.Close()
 	}
-
+	quota.Shutdown()
+	stats.Shutdown()
+	history.Shutdown()
+	config.Shutdown()
 	logger.Info("Server exited")
 	fmt.Println("✅ 服务器已安全退出")
 }

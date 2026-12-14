@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"switchai/appdata"
@@ -114,6 +116,7 @@ type ModelMapping struct {
 	// FallbackEnabled 是总开关：只有勾选且 provider/model 都配置时才生效；
 	// 未勾选时即使留着兜底目标也不会启用（老数据默认 false，行为与升级前一致）。
 	// 仅影响请求路由，不修改本映射。
+	FallbackOnImage       bool   `json:"fallback_on_image"`
 	FallbackEnabled       bool   `json:"fallback_enabled"`
 	FallbackProviderID    string `json:"fallback_provider_id"`
 	FallbackProviderModel string `json:"fallback_provider_model"`
@@ -197,7 +200,7 @@ func Init() error {
 	// 初始化数据库
 	var err error
 	dbPath := getDBPath()
-	db, err = sql.Open("sqlite", dbPath)
+	db, err = sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		return err
 	}
@@ -258,6 +261,7 @@ func initDB() error {
 		provider_id TEXT NOT NULL,
 		provider_model TEXT NOT NULL,
 		fallback_enabled INTEGER DEFAULT 0,
+		fallback_on_image INTEGER NOT NULL DEFAULT 0,
 		fallback_provider_id TEXT DEFAULT '',
 		fallback_provider_model TEXT DEFAULT '',
 		created_at TEXT NOT NULL,
@@ -279,6 +283,9 @@ func initDB() error {
 	// 迁移：映射兜底字段（如果不存在）。fallback_enabled=0 表示不启用兜底，
 	// 老数据升级后默认关闭，路由行为与升级前完全一致。
 	db.Exec("ALTER TABLE model_mappings ADD COLUMN fallback_enabled INTEGER DEFAULT 0")
+	if _, err := db.Exec("ALTER TABLE model_mappings ADD COLUMN fallback_on_image INTEGER NOT NULL DEFAULT 0"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
 	db.Exec("ALTER TABLE model_mappings ADD COLUMN fallback_provider_id TEXT DEFAULT ''")
 	db.Exec("ALTER TABLE model_mappings ADD COLUMN fallback_provider_model TEXT DEFAULT ''")
 
@@ -377,15 +384,20 @@ func (c *Config) Load() error {
 }
 
 func (c *Config) Save() error {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	return c.save()
 }
 
 func (c *Config) save() error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	// 保存 totp_secret
-	_, err := db.Exec("INSERT OR REPLACE INTO config (key, value) VALUES ('totp_secret', ?)", c.TOTPSecret)
+	_, err = tx.Exec("INSERT OR REPLACE INTO config (key, value) VALUES ('totp_secret', ?)", c.TOTPSecret)
 	if err != nil {
 		return err
 	}
@@ -395,20 +407,20 @@ func (c *Config) save() error {
 	if c.TOTPEnabled {
 		totpEnabled = 1
 	}
-	_, err = db.Exec("INSERT OR REPLACE INTO config (key, value) VALUES ('totp_enabled', ?)", totpEnabled)
+	_, err = tx.Exec("INSERT OR REPLACE INTO config (key, value) VALUES ('totp_enabled', ?)", totpEnabled)
 	if err != nil {
 		return err
 	}
 
 	// 保存 session_tokens (JSON 数组)
 	sessionTokensJSON, _ := json.Marshal(c.SessionTokens)
-	_, err = db.Exec("INSERT OR REPLACE INTO config (key, value) VALUES ('session_tokens', ?)", string(sessionTokensJSON))
+	_, err = tx.Exec("INSERT OR REPLACE INTO config (key, value) VALUES ('session_tokens', ?)", string(sessionTokensJSON))
 	if err != nil {
 		return err
 	}
 
 	// 删除并重新插入 providers
-	_, err = db.Exec("DELETE FROM providers")
+	_, err = tx.Exec("DELETE FROM providers")
 	if err != nil {
 		return err
 	}
@@ -429,10 +441,10 @@ func (c *Config) save() error {
 		// （即调用方未显式设值，例如旧 Provider 调用栈或测试构造），省略 INSERT 列以让
 		// SQLite 触发 DEFAULT 99。不在 Go 层做 ==0 翻译，避免把"用户显式存 0"和"未设值"混在一起。
 		if p.QuotaBlockThreshold == 0 {
-			_, err = db.Exec("INSERT INTO providers (id, name, base_url, api_key, model, is_active, created_at, order_num, is_openai_format, quota_block_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			_, err = tx.Exec("INSERT INTO providers (id, name, base_url, api_key, model, is_active, created_at, order_num, is_openai_format, quota_block_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 				p.ID, p.Name, p.BaseURL, p.APIKey, p.Model, isActive, p.CreatedAt, p.Order, isOpenAIFormat, quotaBlock)
 		} else {
-			_, err = db.Exec("INSERT INTO providers (id, name, base_url, api_key, model, is_active, created_at, order_num, is_openai_format, quota_block_enabled, quota_block_threshold) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			_, err = tx.Exec("INSERT INTO providers (id, name, base_url, api_key, model, is_active, created_at, order_num, is_openai_format, quota_block_enabled, quota_block_threshold) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 				p.ID, p.Name, p.BaseURL, p.APIKey, p.Model, isActive, p.CreatedAt, p.Order, isOpenAIFormat, quotaBlock, p.QuotaBlockThreshold)
 		}
 		if err != nil {
@@ -440,17 +452,43 @@ func (c *Config) save() error {
 		}
 	}
 
-	// 删除并重新插入 server_keys
-	_, err = db.Exec("DELETE FROM server_keys")
+	// Never remove retained keys: a DELETE can cascade to model_mappings.
+	active := make(map[string]bool, len(c.ServerKeys))
+	for _, k := range c.ServerKeys {
+		active[k.ID] = true
+	}
+	rows, err := tx.Query("SELECT id FROM server_keys")
 	if err != nil {
 		return err
+	}
+	var removed []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		if !active[id] {
+			removed = append(removed, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range removed {
+		if _, err := tx.Exec("DELETE FROM model_mappings WHERE server_key_id=?", id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM server_keys WHERE id=?", id); err != nil {
+			return err
+		}
 	}
 	for _, k := range c.ServerKeys {
 		isEnabled := 0
 		if k.IsEnabled {
 			isEnabled = 1
 		}
-		_, err = db.Exec("INSERT INTO server_keys (id, key, remark, is_enabled, created_at, order_num, daily_req_limit, total_req_limit, daily_cost_limit, total_cost_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		_, err = tx.Exec("INSERT INTO server_keys (id, key, remark, is_enabled, created_at, order_num, daily_req_limit, total_req_limit, daily_cost_limit, total_cost_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET key=excluded.key,remark=excluded.remark,is_enabled=excluded.is_enabled,created_at=excluded.created_at,order_num=excluded.order_num,daily_req_limit=excluded.daily_req_limit,total_req_limit=excluded.total_req_limit,daily_cost_limit=excluded.daily_cost_limit,total_cost_limit=excluded.total_cost_limit",
 			k.ID, k.Key, k.Remark, isEnabled, k.CreatedAt, k.Order, k.DailyReqLimit, k.TotalReqLimit, k.DailyCostLimit, k.TotalCostLimit)
 		if err != nil {
 			return err
@@ -458,9 +496,10 @@ func (c *Config) save() error {
 	}
 
 	// 清理遗留的 active_provider 行（Task 10 移除字段后无引用）
-	db.Exec("DELETE FROM config WHERE key = 'active_provider'")
-
-	return nil
+	if _, err = tx.Exec("DELETE FROM config WHERE key = 'active_provider'"); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func GetConfig() *Config {
@@ -486,22 +525,17 @@ func GetQuotaBlockEnabled() map[string]bool {
 	return out
 }
 
-// IterateProviders invokes fn with each provider snapshot under the
-// config's read lock. Iteration order is the slice's natural order
-// (sorted by Order). The provider pointer passed to fn aliases the
-// internal slice element — callers MUST NOT mutate the pointed-to
-// Provider. Returns nil if the config singleton has not been initialized.
-//
-// Used by the quota package (eligibleProviders) to enumerate providers
-// without exposing the unexported mutex.
-func IterateProviders(fn func(p *Provider)) {
-	if cfg == nil {
-		return
-	}
-	cfg.mu.RLock()
-	defer cfg.mu.RUnlock()
-	for i := range cfg.Providers {
-		fn(&cfg.Providers[i])
+func (c *Config) ProvidersSnapshot() []Provider {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return slices.Clone(c.Providers)
+}
+
+func IterateProviders(fn func(*Provider)) {
+	if cfg != nil {
+		for _, p := range cfg.ProvidersSnapshot() {
+			fn(&p)
+		}
 	}
 }
 
@@ -512,11 +546,13 @@ func (c *Config) GetFirstActiveProvider() *Provider {
 
 	for i := range c.Providers {
 		if c.Providers[i].IsActive {
-			return &c.Providers[i]
+			v := c.Providers[i]
+			return &v
 		}
 	}
 	if len(c.Providers) > 0 {
-		return &c.Providers[0]
+		v := c.Providers[0]
+		return &v
 	}
 	return nil
 }
@@ -528,15 +564,31 @@ func (c *Config) GetProviderByID(id string) *Provider {
 
 	for i := range c.Providers {
 		if c.Providers[i].ID == id {
-			return &c.Providers[i]
+			v := c.Providers[i]
+			return &v
 		}
 	}
 	return nil
 }
 
-func (c *Config) AddProvider(p Provider) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// 在写锁内准备副本，仅在事务成功后发布。映射独立写库，本路径不修改其切片。
+func (c *Config) draft() *Config {
+	return &Config{Providers: slices.Clone(c.Providers), ServerKeys: slices.Clone(c.ServerKeys), QuotaBlockEnabled: maps.Clone(c.QuotaBlockEnabled),
+		SessionTokens: slices.Clone(c.SessionTokens), TOTPSecret: c.TOTPSecret, TOTPEnabled: c.TOTPEnabled}
+}
+func (c *Config) publish(next *Config) error {
+	if err := next.save(); err != nil {
+		return err
+	}
+	c.Providers, c.ServerKeys, c.QuotaBlockEnabled = next.Providers, next.ServerKeys, next.QuotaBlockEnabled
+	c.SessionTokens, c.TOTPSecret, c.TOTPEnabled = next.SessionTokens, next.TOTPSecret, next.TOTPEnabled
+	return nil
+}
+
+func (base *Config) AddProvider(p Provider) error {
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	c := base.draft()
 
 	// 自动分配序号（最大序号 + 1）
 	maxOrder := 0
@@ -561,29 +613,42 @@ func (c *Config) AddProvider(p Provider) error {
 	// 按序号排序
 	c.sortProviders()
 
-	return c.save()
+	return base.publish(c)
 }
 
 func (c *Config) UpdateProvider(id string, p Provider) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	for i := range c.Providers {
-		if c.Providers[i].ID == id {
-			// 保留原有序号
-			p.Order = c.Providers[i].Order
-			c.Providers[i] = p
-			c.sortProviders()
-			return c.save()
-		}
-	}
-
-	return nil
+	_, err := c.EditProvider(id, func(v *Provider) { *v = p })
+	return err
 }
 
-func (c *Config) DeleteProvider(id string) error {
+var ErrProviderNotFound = errors.New("provider not found")
+
+func (c *Config) EditProvider(id string, edit func(*Provider)) (Provider, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	next := c.draft()
+	for i, old := range next.Providers {
+		if old.ID != id {
+			continue
+		}
+		p := old
+		edit(&p)
+		p.ID, p.Order = id, old.Order
+		next.Providers[i] = p
+		return p, c.publish(next)
+	}
+	return Provider{}, ErrProviderNotFound
+}
+
+func (base *Config) DeleteProvider(id string) error {
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	c := base.draft()
+	if used, err := providerReferenced(id); err != nil {
+		return err
+	} else if used {
+		return ErrProviderReferenced
+	}
 
 	for i := range c.Providers {
 		if c.Providers[i].ID == id {
@@ -602,7 +667,7 @@ func (c *Config) DeleteProvider(id string) error {
 			delete(c.QuotaBlockEnabled, id)
 
 			c.sortProviders()
-			return c.save()
+			return base.publish(c)
 		}
 	}
 
@@ -625,8 +690,10 @@ func (c *Config) SetProviderQuotaBlockEnabled(id string, enabled bool) error {
 	if c.QuotaBlockEnabled == nil {
 		c.QuotaBlockEnabled = map[string]bool{}
 	}
-	c.QuotaBlockEnabled[id] = enabled
 	_, err := db.Exec("UPDATE providers SET quota_block_enabled = ? WHERE id = ?", boolToInt(enabled), id)
+	if err == nil {
+		c.QuotaBlockEnabled[id] = enabled
+	}
 	return err
 }
 
@@ -638,14 +705,16 @@ func (c *Config) SetProviderQuotaBlockEnabled(id string, enabled bool) error {
 func (c *Config) SetProviderQuotaBlockThreshold(id string, threshold int) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _, err := db.Exec("UPDATE providers SET quota_block_threshold = ? WHERE id = ?", threshold, id); err != nil {
+		return err
+	}
 	for i := range c.Providers {
 		if c.Providers[i].ID == id {
 			c.Providers[i].QuotaBlockThreshold = threshold
 			break
 		}
 	}
-	_, err := db.Exec("UPDATE providers SET quota_block_threshold = ? WHERE id = ?", threshold, id)
-	return err
+	return nil
 }
 
 func boolToInt(b bool) int {
@@ -679,14 +748,15 @@ func (c *Config) GenerateServerKeyString() (string, error) {
 }
 
 // GenerateServerKey 生成新的服务器密钥并添加到列表
-func (c *Config) GenerateServerKey() (string, error) {
-	keyStr, err := c.generateServerKeyBody()
+func (base *Config) GenerateServerKey() (string, error) {
+	keyStr, err := base.generateServerKeyBody()
 	if err != nil {
 		return "", err
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	c := base.draft()
 
 	// 查找最大序号
 	maxOrder := 0
@@ -707,7 +777,7 @@ func (c *Config) GenerateServerKey() (string, error) {
 
 	c.ServerKeys = append(c.ServerKeys, serverKey)
 
-	if err := c.save(); err != nil {
+	if err := base.publish(c); err != nil {
 		return "", err
 	}
 
@@ -718,7 +788,11 @@ func (c *Config) GenerateServerKey() (string, error) {
 func (c *Config) GetServerKeys() []ServerKey {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.ServerKeys
+	keys := slices.Clone(c.ServerKeys)
+	for i := range keys {
+		keys[i].Mappings = slices.Clone(keys[i].Mappings)
+	}
+	return keys
 }
 
 // ValidateServerKey 验证密钥是否有效，返回密钥ID和是否有效
@@ -741,16 +815,19 @@ func (c *Config) GetServerKeyByID(id string) *ServerKey {
 
 	for i := range c.ServerKeys {
 		if c.ServerKeys[i].ID == id {
-			return &c.ServerKeys[i]
+			k := c.ServerKeys[i]
+			k.Mappings = slices.Clone(k.Mappings)
+			return &k
 		}
 	}
 	return nil
 }
 
 // AddServerKey 添加服务器密钥
-func (c *Config) AddServerKey(key ServerKey) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (base *Config) AddServerKey(key ServerKey) error {
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	c := base.draft()
 
 	// 查找最大序号
 	maxOrder := 0
@@ -765,13 +842,14 @@ func (c *Config) AddServerKey(key ServerKey) error {
 	key.Order = maxOrder + 1
 
 	c.ServerKeys = append(c.ServerKeys, key)
-	return c.save()
+	return base.publish(c)
 }
 
 // UpdateServerKey 更新服务器密钥
-func (c *Config) UpdateServerKey(id string, key ServerKey) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (base *Config) UpdateServerKey(id string, key ServerKey) error {
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	c := base.draft()
 
 	for i := range c.ServerKeys {
 		if c.ServerKeys[i].ID != id {
@@ -796,16 +874,17 @@ func (c *Config) UpdateServerKey(id string, key ServerKey) error {
 		key.Order = c.ServerKeys[i].Order
 		key.Mappings = c.ServerKeys[i].Mappings // 前端编辑表单不发 mappings，整体替换会清空内存里的映射
 		c.ServerKeys[i] = key
-		return c.save()
+		return base.publish(c)
 	}
 
 	return nil
 }
 
 // DeleteServerKey 删除服务器密钥
-func (c *Config) DeleteServerKey(id string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (base *Config) DeleteServerKey(id string) error {
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	c := base.draft()
 
 	for i := range c.ServerKeys {
 		if c.ServerKeys[i].ID == id {
@@ -819,7 +898,7 @@ func (c *Config) DeleteServerKey(id string) error {
 				}
 			}
 
-			return c.save()
+			return base.publish(c)
 		}
 	}
 
@@ -841,29 +920,31 @@ func (c *Config) IsTOTPEnabled() bool {
 }
 
 // SetTOTPSecret 设置 TOTP 密钥（首次设置时调用）
-func (c *Config) SetTOTPSecret(secret string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (base *Config) SetTOTPSecret(secret string) error {
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	c := base.draft()
 
 	c.TOTPSecret = secret
 	c.TOTPEnabled = false // 首次设置时未启用，需要验证后启用
-	return c.save()
+	return base.publish(c)
 }
 
 // EnableTOTP 启用 TOTP（验证成功后调用）
-func (c *Config) EnableTOTP() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (base *Config) EnableTOTP() error {
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	c := base.draft()
 
 	c.TOTPEnabled = true
-	return c.save()
+	return base.publish(c)
 }
 
 // GetSessionTokens 获取所有会话 tokens
 func (c *Config) GetSessionTokens() []SessionTokenEntry {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.SessionTokens
+	return slices.Clone(c.SessionTokens)
 }
 
 // ValidateSessionToken 验证会话 token 是否有效
@@ -880,48 +961,52 @@ func (c *Config) ValidateSessionToken(token string) bool {
 }
 
 // AddSessionToken 添加新的会话 token
-func (c *Config) AddSessionToken(token string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (base *Config) AddSessionToken(token string) error {
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	c := base.draft()
 
 	c.SessionTokens = append(c.SessionTokens, SessionTokenEntry{
 		Token:     token,
 		CreatedAt: time.Now(),
 	})
-	return c.save()
+	return base.publish(c)
 }
 
 // RemoveSessionToken 移除指定的会话 token
-func (c *Config) RemoveSessionToken(token string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (base *Config) RemoveSessionToken(token string) error {
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	c := base.draft()
 
 	for i, entry := range c.SessionTokens {
 		if entry.Token == token {
 			c.SessionTokens = append(c.SessionTokens[:i], c.SessionTokens[i+1:]...)
-			return c.save()
+			return base.publish(c)
 		}
 	}
 	return nil
 }
 
 // ClearAllSessionTokens 清除所有会话 token
-func (c *Config) ClearAllSessionTokens() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (base *Config) ClearAllSessionTokens() error {
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	c := base.draft()
 
 	c.SessionTokens = nil
-	return c.save()
+	return base.publish(c)
 }
 
 // ResetTOTP 重置 TOTP 数据（清除密钥和启用状态，但保留其他配置）
-func (c *Config) ResetTOTP() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (base *Config) ResetTOTP() error {
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	c := base.draft()
 
 	c.TOTPSecret = ""
 	c.TOTPEnabled = false
-	return c.save()
+	return base.publish(c)
 }
 
 // LoadMappingsForKey 返回指定 key 的所有 mappings。
@@ -934,7 +1019,7 @@ func (c *Config) LoadMappingsForKey(keyID string) []ModelMapping {
 
 // loadMappingsForKeyNoLock 是 LoadMappingsForKey 的无锁实现，调用前需持有 c.mu 读或写锁。
 func (c *Config) loadMappingsForKeyNoLock(keyID string) []ModelMapping {
-	rows, err := db.Query("SELECT id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_provider_id, fallback_provider_model, created_at FROM model_mappings WHERE server_key_id = ? ORDER BY created_at", keyID)
+	rows, err := db.Query("SELECT id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_on_image, fallback_provider_id, fallback_provider_model, created_at FROM model_mappings WHERE server_key_id = ? ORDER BY created_at", keyID)
 	if err != nil {
 		return nil
 	}
@@ -943,7 +1028,7 @@ func (c *Config) loadMappingsForKeyNoLock(keyID string) []ModelMapping {
 	var out []ModelMapping
 	for rows.Next() {
 		var m ModelMapping
-		if err := rows.Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.FallbackEnabled, &m.FallbackProviderID, &m.FallbackProviderModel, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.FallbackEnabled, &m.FallbackOnImage, &m.FallbackProviderID, &m.FallbackProviderModel, &m.CreatedAt); err != nil {
 			return out
 		}
 		out = append(out, m)
@@ -962,9 +1047,9 @@ func (c *Config) GetMappingForRouting(keyID, userModel string) (*ModelMapping, *
 
 	var m ModelMapping
 	err := db.QueryRow(
-		"SELECT id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_provider_id, fallback_provider_model, created_at FROM model_mappings WHERE server_key_id = ? AND user_model = ?",
+		"SELECT id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_on_image, fallback_provider_id, fallback_provider_model, created_at FROM model_mappings WHERE server_key_id = ? AND user_model = ?",
 		keyID, userModel,
-	).Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.FallbackEnabled, &m.FallbackProviderID, &m.FallbackProviderModel, &m.CreatedAt)
+	).Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.FallbackEnabled, &m.FallbackOnImage, &m.FallbackProviderID, &m.FallbackProviderModel, &m.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil, fmt.Errorf("model %q not allowed for this key", userModel)
 	}
@@ -977,7 +1062,8 @@ func (c *Config) GetMappingForRouting(keyID, userModel string) (*ModelMapping, *
 			if !c.Providers[i].IsActive {
 				return nil, nil, fmt.Errorf("model %q not supported (provider inactive)", userModel)
 			}
-			return &m, &c.Providers[i], nil
+			p := c.Providers[i]
+			return &m, &p, nil
 		}
 	}
 	return nil, nil, ErrConfiguredProviderMissing
@@ -996,8 +1082,8 @@ func (c *Config) AddMapping(keyID string, m ModelMapping) (ModelMapping, error) 
 	}
 
 	_, err := db.Exec(
-		"INSERT INTO model_mappings (id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_provider_id, fallback_provider_model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		m.ID, m.ServerKeyID, m.UserModel, m.ProviderID, m.ProviderModel, m.FallbackEnabled, m.FallbackProviderID, m.FallbackProviderModel, m.CreatedAt,
+		"INSERT INTO model_mappings (id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_on_image, fallback_provider_id, fallback_provider_model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		m.ID, m.ServerKeyID, m.UserModel, m.ProviderID, m.ProviderModel, m.FallbackEnabled, m.FallbackOnImage, m.FallbackProviderID, m.FallbackProviderModel, m.CreatedAt,
 	)
 	if err != nil {
 		return ModelMapping{}, err
@@ -1015,8 +1101,8 @@ func (c *Config) UpdateMapping(keyID, mappingID string, m ModelMapping) error {
 	defer c.mu.Unlock()
 
 	res, err := db.Exec(
-		"UPDATE model_mappings SET user_model = ?, provider_id = ?, provider_model = ?, fallback_enabled = ?, fallback_provider_id = ?, fallback_provider_model = ? WHERE id = ? AND server_key_id = ?",
-		m.UserModel, m.ProviderID, m.ProviderModel, m.FallbackEnabled, m.FallbackProviderID, m.FallbackProviderModel, mappingID, keyID,
+		"UPDATE model_mappings SET user_model = ?, provider_id = ?, provider_model = ?, fallback_enabled = ?, fallback_on_image = ?, fallback_provider_id = ?, fallback_provider_model = ? WHERE id = ? AND server_key_id = ?",
+		m.UserModel, m.ProviderID, m.ProviderModel, m.FallbackEnabled, m.FallbackOnImage, m.FallbackProviderID, m.FallbackProviderModel, mappingID, keyID,
 	)
 	if err != nil {
 		return err
@@ -1033,6 +1119,7 @@ func (c *Config) UpdateMapping(keyID, mappingID string, m ModelMapping) error {
 				c.ServerKeys[idx].Mappings[j].ProviderID = m.ProviderID
 				c.ServerKeys[idx].Mappings[j].ProviderModel = m.ProviderModel
 				c.ServerKeys[idx].Mappings[j].FallbackEnabled = m.FallbackEnabled
+				c.ServerKeys[idx].Mappings[j].FallbackOnImage = m.FallbackOnImage
 				c.ServerKeys[idx].Mappings[j].FallbackProviderID = m.FallbackProviderID
 				c.ServerKeys[idx].Mappings[j].FallbackProviderModel = m.FallbackProviderModel
 				break
@@ -1109,8 +1196,14 @@ func (c *Config) HasMappingsForProvider(providerID string) (bool, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
+	return providerReferenced(providerID)
+}
+
+var ErrProviderReferenced = errors.New("provider is referenced by a model mapping")
+
+func providerReferenced(providerID string) (bool, error) {
 	var n int
-	err := db.QueryRow("SELECT COUNT(*) FROM model_mappings WHERE provider_id = ?", providerID).Scan(&n)
+	err := db.QueryRow("SELECT COUNT(*) FROM model_mappings WHERE provider_id = ? OR fallback_provider_id = ?", providerID, providerID).Scan(&n)
 	if err != nil {
 		return false, err
 	}

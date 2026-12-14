@@ -10,7 +10,7 @@ import (
 	"switchai/appdata"
 )
 
-// resetForTest 把包级 db/broadcast/clients/homeCache 等状态重置，并在临时目录里重新初始化，
+// resetForTest 把包级 db/broadcast/clients 等状态重置，并在临时目录里重新初始化，
 // 避免测试间污染。history 包用全局单例，每个测试都需要独立的数据目录。
 // appdata 不读环境变量，参考 proxy_test.go 用 chdir 隔离。
 func resetForTest(t *testing.T) {
@@ -36,8 +36,6 @@ func resetForTest(t *testing.T) {
 	}
 	broadcast = nil
 	clients = nil
-	homeCache = nil
-	homeCacheTotal = 0
 	history = nil
 }
 

@@ -500,12 +500,6 @@ func handleHistoryWebSocket(c *gin.Context) {
 	history.AddClient(conn)
 	log.Println("New history WebSocket client connected")
 
-	// 发送最近 20 条历史记录
-	records, total := history.GetRecordsSummary(1, 20, history.RecordFilters{})
-	if err := conn.WriteJSON(gin.H{"type": "history", "records": records, "total": total}); err != nil {
-		log.Printf("Error sending initial history: %v", err)
-	}
-
 	// 保持连接，等待客户端断开
 	defer history.RemoveClient(conn)
 
@@ -521,10 +515,9 @@ func handleHistoryWebSocket(c *gin.Context) {
 func getProviders(c *gin.Context) {
 	cfg := config.GetConfig()
 	// 不返回实际的 API Key，保护密钥安全
-	providers := make([]config.Provider, len(cfg.Providers))
-	for i, p := range cfg.Providers {
-		providers[i] = p
-		providers[i].APIKey = "" // 返回空，避免泄露
+	providers := cfg.ProvidersSnapshot()
+	for i := range providers {
+		providers[i].APIKey = ""
 	}
 	snaps := quota.Snapshots()
 	flags := quota.BlockEnabledFlags()
@@ -571,67 +564,82 @@ func getProviders(c *gin.Context) {
 }
 
 func addProvider(c *gin.Context) {
-	var provider config.Provider
-	if err := c.ShouldBindJSON(&provider); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	var body struct {
+		config.Provider
+		Active *bool `json:"is_active"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
-
-	provider.ID = uuid.New().String()
-	provider.CreatedAt = time.Now().Format(time.RFC3339)
-	if !provider.IsActive {
-		provider.IsActive = true // 新建默认激活
-	}
-
-	if err := config.GetConfig().AddProvider(provider); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	p := body.Provider
+	p.ID = uuid.New().String()
+	p.CreatedAt = time.Now().Format(time.RFC3339)
+	p.IsActive = body.Active == nil || *body.Active
+	if err := config.GetConfig().AddProvider(p); err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-
-	broadcastConfigChange(c, "provider_added", provider.ID)
-	c.JSON(http.StatusOK, provider)
+	broadcastConfigChange(c, "provider_added", p.ID)
+	p.APIKey = ""
+	c.JSON(200, p)
 }
 
 func updateProvider(c *gin.Context) {
+	var body struct {
+		Name    *string `json:"name"`
+		BaseURL *string `json:"base_url"`
+		APIKey  string  `json:"api_key"`
+		Model   *string `json:"model"`
+		OpenAI  *bool   `json:"is_openai_format"`
+		Active  *bool   `json:"is_active"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
 	id := c.Param("id")
-	var provider config.Provider
-	if err := c.ShouldBindJSON(&provider); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
-	provider.ID = id
-	// 如果 api_key 为空，保留原值
-	if provider.APIKey == "" {
-		oldProvider := config.GetConfig().GetProviderByID(id)
-		if oldProvider != nil {
-			provider.APIKey = oldProvider.APIKey
-			provider.IsActive = oldProvider.IsActive // 保留原激活状态
+	p, err := config.GetConfig().EditProvider(id, func(p *config.Provider) {
+		if body.Name != nil {
+			p.Name = *body.Name
 		}
-	}
-
-	if err := config.GetConfig().UpdateProvider(id, provider); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		if body.BaseURL != nil {
+			p.BaseURL = *body.BaseURL
+		}
+		if body.APIKey != "" {
+			p.APIKey = body.APIKey
+		}
+		if body.Model != nil {
+			p.Model = *body.Model
+		}
+		if body.OpenAI != nil {
+			p.IsOpenAIFormat = *body.OpenAI
+		}
+		if body.Active != nil {
+			p.IsActive = *body.Active
+		}
+	})
+	if errors.Is(err, config.ErrProviderNotFound) {
+		c.JSON(404, gin.H{"error": err.Error()})
 		return
 	}
-
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	broadcastConfigChange(c, "provider_updated", id)
-	c.JSON(http.StatusOK, provider)
+	p.APIKey = ""
+	c.JSON(200, p)
 }
 
 func deleteProvider(c *gin.Context) {
 	id := c.Param("id")
-	hasMappings, err := config.GetConfig().HasMappingsForProvider(id)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	if hasMappings {
-		c.JSON(http.StatusConflict, gin.H{"error": "provider has active mapping(s); delete them first"})
-		return
-	}
 	if err := config.GetConfig().DeleteProvider(id); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		if errors.Is(err, config.ErrProviderReferenced) {
+			c.JSON(409, gin.H{"error": "请先移除关联的主模型或兜底映射"})
+			return
+		}
+		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
 	// Prune in-memory quota state so deleted providers don't leak forever.
@@ -758,18 +766,15 @@ func activateProvider(c *gin.Context) {
 	id := c.Param("id")
 	cfg := config.GetConfig()
 
-	provider := cfg.GetProviderByID(id)
-	if provider == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Provider not found"})
+	provider, err := cfg.EditProvider(id, func(p *config.Provider) { p.IsActive = !p.IsActive })
+	if errors.Is(err, config.ErrProviderNotFound) {
+		c.JSON(404, gin.H{"error": err.Error()})
 		return
 	}
-
-	provider.IsActive = !provider.IsActive
-	if err := cfg.UpdateProvider(id, *provider); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-
 	broadcastConfigChange(c, "provider_activated", id)
 	c.JSON(http.StatusOK, gin.H{
 		"message":   "Provider activation toggled",
@@ -986,9 +991,6 @@ func testServerKey(c *gin.Context) {
 		return
 	}
 
-	log.Printf("🔍 Testing server-key: %s, user_model: %s → provider: %s (format: %s, key type: %s)",
-		keyID, req.UserModel, provider.Name, req.ProviderType, serverKey.Key[:12]+"...")
-
 	// 构建测试请求，发送到本服务的代理端点
 	var reqBody []byte
 	var targetURL string
@@ -1035,13 +1037,6 @@ func testServerKey(c *gin.Context) {
 	if !isOpenAIFormat {
 		testReq.Header.Set("anthropic-version", "2023-06-01")
 	}
-
-	// 记录请求详情（key 只显示前后各4位）
-	maskedKey := serverKey.Key
-	if len(maskedKey) > 8 {
-		maskedKey = maskedKey[:4] + "..." + maskedKey[len(maskedKey)-4:]
-	}
-	log.Printf("📡 Request details - BaseURL: %s, Format: %s, Key: %s", baseURL, req.ProviderType, maskedKey)
 
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(testReq)
@@ -1128,13 +1123,19 @@ func getModelStats(c *gin.Context) {
 }
 
 func resetStats(c *gin.Context) {
-	stats.ResetStats()
+	if err := stats.ResetStats(); err != nil {
+		c.JSON(500, gin.H{"error": "reset failed"})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"message": "All stats reset successfully"})
 }
 
 func resetProviderStats(c *gin.Context) {
 	providerID := c.Param("provider_id")
-	stats.ResetProviderStats(providerID)
+	if err := stats.ResetProviderStats(providerID); err != nil {
+		c.JSON(500, gin.H{"error": "provider reset failed"})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"message": "Provider stats reset successfully"})
 }
 
@@ -1200,12 +1201,18 @@ func validateKeyMappingInput(m *config.ModelMapping) string {
 	if config.GetConfig().GetProviderByID(m.ProviderID) == nil {
 		return "provider not found"
 	}
+	if !m.FallbackEnabled {
+		m.FallbackOnImage = false
+	}
 	if m.FallbackEnabled {
+		if m.FallbackProviderID == m.ProviderID && m.FallbackProviderModel == m.ProviderModel {
+			return "兜底目标不能与主模型完全相同"
+		}
 		if m.FallbackProviderID == "" || m.FallbackProviderModel == "" {
 			return "fallback provider and model are required when fallback enabled"
 		}
-		if config.GetConfig().GetProviderByID(m.FallbackProviderID) == nil {
-			return "fallback provider not found"
+		if p := config.GetConfig().GetProviderByID(m.FallbackProviderID); p == nil || !p.IsActive {
+			return "兜底服务商不存在或已停用"
 		}
 	}
 	return ""

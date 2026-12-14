@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS model_mappings (
 	provider_id TEXT NOT NULL,
 	provider_model TEXT NOT NULL,
 	fallback_enabled INTEGER DEFAULT 0,
+	fallback_on_image INTEGER NOT NULL DEFAULT 0,
 	fallback_provider_id TEXT DEFAULT '',
 	fallback_provider_model TEXT DEFAULT '',
 	created_at TEXT NOT NULL,

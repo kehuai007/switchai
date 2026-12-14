@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"switchai/appdata"
-	"switchai/history"
+
 	"switchai/logger"
 	"switchai/quota"
 
@@ -112,6 +112,9 @@ type Stats struct {
 	// forbids concurrent writers on a single conn; the initial summary send,
 	// the periodic quota push, and ping frames all funnel through here.
 	writeMu sync.Mutex
+	stop    chan struct{}
+	done    chan struct{}
+	once    sync.Once
 }
 
 // pushInterval drives the periodic full-summary broadcast (includes the
@@ -134,12 +137,13 @@ func Init() {
 
 	dbPath := filepath.Join(dataDir, "stats.db")
 	var err error
-	db, err = sql.Open("sqlite", dbPath)
+	db, err = sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		logger.Error("Failed to open stats db: %v", err)
 		return
 	}
 
+	db.SetMaxOpenConns(1)
 	if err := initDB(); err != nil {
 		logger.Error("Failed to init stats db: %v", err)
 		db.Close()
@@ -163,7 +167,7 @@ func Init() {
 
 	stats = &Stats{
 		clients:   make(map[*websocket.Conn]bool),
-		broadcast: make(chan UsageRecord, 100),
+		broadcast: make(chan UsageRecord, 1), stop: make(chan struct{}), done: make(chan struct{}),
 	}
 
 	go stats.handleBroadcast()
@@ -301,7 +305,7 @@ func initDB() error {
 	for _, migration := range migrations {
 		db.Exec(migration)
 	}
-	return nil
+	return initRollups()
 }
 
 // backfillModelStats 在模型统计表为空时，用现有 usage_records 回填一次。
@@ -401,22 +405,10 @@ func GetKeyTodayBuckets(keyID, bucket string) (*TodayStats, error) {
 		div = int64(18000 * 1e9)
 	}
 
-	query := `
-		SELECT ((timestamp - ?) / ?) * ? + ? AS t,
-		       COALESCE(SUM(input_tokens), 0),
-		       COALESCE(SUM(output_tokens), 0),
-		       COALESCE(SUM(cache_read_tokens), 0),
-		       COALESCE(SUM(cache_write_tokens), 0),
-		       COUNT(*)
-		FROM usage_records
-		WHERE key_id = ? AND timestamp >= ?
-		GROUP BY t
-		ORDER BY t
-	`
-	// 把 todayStart 作为锚点再做桶取整，这样桶边界对齐到「今日 00:00」而不是 Unix 纪元，
-	// 否则 5h 桶会落到 1782000000000000000 这类与 todayStart 不一致的绝对时间上，
-	// 导致后续按 raw[todayStartUnix + i*div] 查表时全部 miss，bucket 全为 0。
-	rows, err := db.Query(query, todayStartUnix, div, div, todayStartUnix, keyID, todayStartUnix)
+	query := `SELECT (hour * 3600000000000 / ?) * ? + ? AS t, SUM(input_tokens),SUM(output_tokens),
+ SUM(cache_read_tokens),SUM(cache_write_tokens),SUM(request_count)
+ FROM usage_hourly WHERE key_id=? AND date=? GROUP BY t ORDER BY t`
+	rows, err := db.Query(query, div, div, todayStartUnix, keyID, todayStart.Format("2006-01-02"))
 	if err != nil {
 		return nil, err
 	}
@@ -460,12 +452,18 @@ func GetKeyTodayBuckets(keyID, bucket string) (*TodayStats, error) {
 }
 
 func Shutdown() {
+	if stats != nil && stats.stop != nil {
+		stats.once.Do(func() { close(stats.stop); <-stats.done })
+	}
 	if db != nil {
 		db.Close()
 	}
 }
 
 func (s *Stats) handleBroadcast() {
+	if s.done != nil {
+		defer close(s.done)
+	}
 	pushTicker := time.NewTicker(pushInterval)
 	defer pushTicker.Stop()
 	pingTicker := time.NewTicker(pingInterval)
@@ -473,16 +471,15 @@ func (s *Stats) handleBroadcast() {
 
 	for {
 		select {
-		case record, ok := <-s.broadcast:
+		case <-s.stop:
+			return
+		case _, ok := <-s.broadcast:
 			if !ok {
 				return
 			}
-			// 有新 usage：广播完整摘要（含最新 provider_quotas）。
-			s.writeToAllClients(s.GetSummary())
-			// 同时广播单条记录给 history WebSocket 客户端
-			history.BroadcastRecord(record.ProviderID, record.ProviderName, record.Model, record.UserModel,
-				record.InputTokens, record.OutputTokens, record.CacheReadTokens, record.CacheWriteTokens,
-				record.Duration, record.Timestamp, record.KeyID, record.ClientIP)
+			if s.clientCount() > 0 {
+				s.writeToAllClients(s.GetSummary())
+			}
 		case <-pushTicker.C:
 			// 空闲也定时推：额度重置等 quota 变化不再依赖 usage 事件。
 			// 无客户端时跳过昂贵的 GetSummary（DB 查询）。
@@ -518,6 +515,7 @@ func (s *Stats) writeToAllClients(payload interface{}) {
 
 	var dead []*websocket.Conn
 	for _, client := range conns {
+		client.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		if err := client.WriteJSON(payload); err != nil {
 			logger.Error("WebSocket write error: %v", err)
 			client.Close()
@@ -571,6 +569,7 @@ func (s *Stats) SendInitialSummary(conn *websocket.Conn) {
 	summary := s.GetSummary()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if err := conn.WriteJSON(summary); err != nil {
 		logger.Error("Error sending initial stats: %v", err)
 	}
@@ -604,6 +603,7 @@ func RecordUsage(providerID, providerName, model, userModel, group, reqType stri
 		return
 	}
 
+	now := time.Now()
 	totalTokens := totalTokenCount(inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens)
 
 	tx, err := db.Begin()
@@ -621,21 +621,21 @@ func RecordUsage(providerID, providerName, model, userModel, group, reqType stri
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		providerID, providerName, model, inputTokens, outputTokens,
 		cacheReadTokens, cacheWriteTokens, totalTokens,
-		duration, timeToFirst, time.Now().UnixNano(), group, reqType, keyID, clientIP, userModel)
+		duration, timeToFirst, now.UnixNano(), group, reqType, keyID, clientIP, userModel)
 	if err != nil {
 		logger.Error("Failed to insert usage record: %v", err)
 		return
 	}
 
 	// Maintain max 1000 records - delete oldest if over limit
-	_, err = tx.Exec(`DELETE FROM usage_records WHERE id NOT IN (SELECT id FROM usage_records ORDER BY timestamp DESC LIMIT 1000)`)
+	_, err = tx.Exec(`DELETE FROM usage_records WHERE id IN (SELECT id FROM usage_records ORDER BY timestamp DESC LIMIT -1 OFFSET 1000)`)
 	if err != nil {
 		logger.Error("Failed to trim usage records: %v", err)
 		return
 	}
 
 	// Delete records older than 7 days
-	sevenDaysAgo := time.Now().AddDate(0, 0, -7).UnixNano()
+	sevenDaysAgo := now.AddDate(0, 0, -7).UnixNano()
 	_, err = tx.Exec(`DELETE FROM usage_records WHERE timestamp < ?`, sevenDaysAgo)
 	if err != nil {
 		logger.Error("Failed to delete old usage records: %v", err)
@@ -711,7 +711,7 @@ func RecordUsage(providerID, providerName, model, userModel, group, reqType stri
 		}
 
 		// Upsert key_daily_stats
-		today := time.Now().Format("2006-01-02")
+		today := now.Format("2006-01-02")
 		_, err = tx.Exec(`
 			INSERT INTO key_daily_stats (key_id, date, request_count, input_tokens, output_tokens,
 				cache_read_tokens, cache_write_tokens)
@@ -734,7 +734,7 @@ func RecordUsage(providerID, providerName, model, userModel, group, reqType stri
 	if modelName == "" {
 		modelName = "unknown"
 	}
-	now := time.Now()
+
 	dateKey := now.Format("2006-01-02")
 	hourKey := now.Hour()
 
@@ -773,7 +773,7 @@ func RecordUsage(providerID, providerName, model, userModel, group, reqType stri
 	}
 
 	// 累加 provider_token_history（10s 桶）
-	tb := time.Now().UnixNano() / 1e10 * 10
+	tb := now.UnixNano() / 1e10 * 10
 	_, err = tx.Exec(`
 		INSERT INTO provider_token_history (provider_id, t_bucket, input_tokens, output_tokens,
 			cache_read_tokens, cache_write_tokens, total_tokens, request_count)
@@ -809,7 +809,7 @@ func RecordUsage(providerID, providerName, model, userModel, group, reqType stri
 		TotalTokens:      totalTokens,
 		Duration:         duration,
 		TimeToFirst:      timeToFirst,
-		Timestamp:        time.Now(),
+		Timestamp:        now,
 		Group:            group,
 		Type:             reqType,
 		KeyID:            keyID,
@@ -831,8 +831,13 @@ func RecordUsage(providerID, providerName, model, userModel, group, reqType stri
 		clientIP,
 	)
 
-	// Broadcast - block if channel is full to ensure delivery
-	stats.broadcast <- record
+	// Full summaries supersede previous updates. Never block a request on a slow dashboard.
+	if stats != nil && stats.clientCount() > 0 {
+		select {
+		case stats.broadcast <- record:
+		default:
+		}
+	}
 }
 
 func GetStats() *Stats {
@@ -1407,110 +1412,6 @@ func GetKeyStats(keyID string) *KeyStats {
 	return &ks
 }
 
-func ResetStats() {
-	if db == nil {
-		return
-	}
-
-	_, err := db.Exec(`DELETE FROM usage_records; DELETE FROM provider_stats; DELETE FROM key_stats;`)
-	if err != nil {
-		logger.Error("Failed to reset stats: %v", err)
-	}
-	logger.Info("✅ 所有统计数据已重置")
-}
-
-func ResetProviderStats(providerID string) {
-	if db == nil {
-		return
-	}
-
-	tx, err := db.Begin()
-	if err != nil {
-		logger.Error("Failed to begin transaction: %v", err)
-		return
-	}
-	defer tx.Rollback()
-
-	// First get all key_ids that have usage_records for this provider
-	rows, err := tx.Query(`SELECT DISTINCT key_id FROM usage_records WHERE provider_id = ?`, providerID)
-	if err != nil {
-		logger.Error("Failed to get key_ids: %v", err)
-		return
-	}
-	var keyIDs []string
-	for rows.Next() {
-		var keyID string
-		if err := rows.Scan(&keyID); err != nil {
-			continue
-		}
-		keyIDs = append(keyIDs, keyID)
-	}
-	rows.Close()
-
-	// Delete usage_records for this provider
-	_, err = tx.Exec(`DELETE FROM usage_records WHERE provider_id = ?`, providerID)
-	if err != nil {
-		logger.Error("Failed to reset provider usage records: %v", err)
-		return
-	}
-
-	// Delete provider_stats for this provider
-	_, err = tx.Exec(`DELETE FROM provider_stats WHERE provider_id = ?`, providerID)
-	if err != nil {
-		logger.Error("Failed to reset provider stats: %v", err)
-		return
-	}
-
-	// Recalculate key_stats for affected keys based on remaining usage_records
-	for _, keyID := range keyIDs {
-		// Get aggregated stats from remaining usage_records for this key
-		var inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, requestCount int
-		var ipsJSON string
-
-		err := tx.QueryRow(`
-			SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
-				COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
-				COALESCE(SUM(total_tokens), 0), COUNT(*),
-				COALESCE((SELECT ip_addresses FROM key_stats WHERE key_id = ?), '[]')
-			FROM usage_records WHERE key_id = ?`, keyID, keyID).Scan(
-			&inputTokens, &outputTokens, &cacheReadTokens, &cacheWriteTokens, &totalTokens, &requestCount, &ipsJSON)
-		if err != nil && err != sql.ErrNoRows {
-			logger.Error("Failed to recalculate key stats for %s: %v", keyID, err)
-			continue
-		}
-
-		if requestCount == 0 {
-			// No more usage_records for this key, delete the key_stats entry
-			_, err = tx.Exec(`DELETE FROM key_stats WHERE key_id = ?`, keyID)
-			if err != nil {
-				logger.Error("Failed to delete key_stats for %s: %v", keyID, err)
-			}
-		} else {
-			// Update key_stats with recalculated values
-			_, err = tx.Exec(`
-				UPDATE key_stats SET
-					input_tokens = ?,
-					output_tokens = ?,
-					cache_read_tokens = ?,
-					cache_write_tokens = ?,
-					total_tokens = ?,
-					request_count = ?
-				WHERE key_id = ?`,
-				inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, requestCount, keyID)
-			if err != nil {
-				logger.Error("Failed to update key_stats for %s: %v", keyID, err)
-			}
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		logger.Error("Failed to commit: %v", err)
-		return
-	}
-
-	logger.Info("✅ 供应商 %s 的统计数据已重置", providerID)
-}
-
 func ResetKeyStats(keyID string) {
 	if db == nil {
 		return
@@ -1523,6 +1424,12 @@ func ResetKeyStats(keyID string) {
 	}
 	defer tx.Rollback()
 
+	for _, table := range []string{"usage_hourly", "key_daily_stats"} {
+		if _, err = tx.Exec("DELETE FROM "+table+" WHERE key_id=?", keyID); err != nil {
+			logger.Error("Failed to reset key stats: %v", err)
+			return
+		}
+	}
 	_, err = tx.Exec(`DELETE FROM key_stats WHERE key_id = ?`, keyID)
 	if err != nil {
 		logger.Error("Failed to reset key stats: %v", err)

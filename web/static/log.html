@@ -949,7 +949,7 @@
                 } else if (data.id) {
                     // 单条新记录：只有命中当前筛选条件才计入并插入表格
                     if (recordMatchesFilters(data)) {
-                        totalRecords++;
+                        totalRecords = Math.min(1000, totalRecords + 1);
                         prependRecord(data);
                         updatePagination();
                     }

@@ -16,7 +16,6 @@ import (
 	"switchai/config"
 	"switchai/history"
 	"switchai/logger"
-	"switchai/quota"
 	"switchai/stats"
 	"time"
 
@@ -189,6 +188,10 @@ func listModelsForKey(c *gin.Context) {
 // doRequestWithRetry 执行请求并在遇到 "try again" 错误时自动重试
 // finalAttempt 是最后一次执行的 attempt 编号（从 1 开始）。调用方用 finalAttempt-1 得到额外重试次数。
 func doRequestWithRetry(req *http.Request, bodyBytes []byte, provider *config.Provider, maxRetries int) (resp *http.Response, finalAttempt int, err error) {
+	return sendWithRetry(req, bodyBytes, maxRetries, nil)
+}
+
+func sendWithRetry(req *http.Request, bodyBytes []byte, maxRetries int, state *proxyAttempt) (resp *http.Response, finalAttempt int, err error) {
 	var lastResp *http.Response
 	var lastErr error
 	// 参数兼容重试各只做一次：标准 OpenAI 用 max_completion_tokens，
@@ -201,32 +204,56 @@ func doRequestWithRetry(req *http.Request, bodyBytes []byte, provider *config.Pr
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		finalAttempt = attempt
 		// 为每次重试创建新的请求体 reader
-		req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		if err := req.Context().Err(); err != nil {
+			return nil, attempt - 1, err
+		}
+		payload := bodyBytes
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(payload)), nil }
+		req.Body, _ = req.GetBody()
+		if state != nil && attempt > 1 {
+			state.modifiedRequestBody = historyBody(payload)
+			state.requestSize = int64(len(payload))
+		}
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := upstreamClient.Do(req)
+		if state != nil {
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			logger.Info("upstream request_id=%s target=%s model=%s attempt=%d bytes=%d status=%d", req.Header.Get("X-Request-Id"), state.provider.ID, state.providerModel, attempt, len(payload), status)
+		}
 		if err != nil {
 			lastErr = err
 			if attempt < maxRetries {
 				logger.Info("⚠️ 请求失败 (尝试 %d/%d): %v，准备重试...", attempt, maxRetries, err)
-				time.Sleep(time.Duration(attempt) * time.Second) // 递增延迟
+				if e := retryDelay(req.Context(), attempt); e != nil {
+					return nil, attempt, e
+				} // 递增延迟
 				continue
 			}
 			return nil, attempt, err
 		}
 
-		// 读取响应体以检查是否包含 "try again" 错误
-		respBody, err := io.ReadAll(resp.Body)
+		// Successful streams go directly to the downstream scanner. Only bounded
+		// non-streaming payloads and HTTP errors need buffering for retries.
+		if err := openResponseBody(resp); err != nil {
+			resp.Body.Close()
+			return nil, attempt, err
+		}
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if resp.StatusCode < 400 && (strings.Contains(ct, "text/event-stream") || state != nil && state.stream && !strings.Contains(ct, "json")) {
+			return resp, attempt, nil
+		}
+		limit := byteLimit("SWITCHAI_MAX_RESPONSE_MIB")
+		respBody, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		resp.Body.Close()
 		if err != nil {
-			lastErr = err
-			if attempt < maxRetries {
-				logger.Info("⚠️ 读取响应失败 (尝试 %d/%d): %v，准备重试...", attempt, maxRetries, err)
-				time.Sleep(time.Duration(attempt) * time.Second)
-				continue
-			}
 			return nil, attempt, err
 		}
-
+		if int64(len(respBody)) > limit {
+			return nil, attempt, errors.New("upstream response exceeds configured size")
+		}
 		// 参数兼容重试：部分 OpenAI 系模型（如 gpt-6）在 Anthropic 兼容层下仍拒收
 		// max_tokens，要求改用 max_completion_tokens；而 Anthropic 协议客户端固定发送
 		// max_tokens，原样透传会被上游 400。检测到该错误后把参数改名重试一次。
@@ -305,12 +332,14 @@ func doRequestWithRetry(req *http.Request, bodyBytes []byte, provider *config.Pr
 		// 如果需要重试且还有重试次数
 		if shouldRetry && attempt < maxRetries {
 			logger.Info("⚠️ 检测到需重试错误 (尝试 %d/%d)：status=%d, type=overloaded_error，准备重试...", attempt, maxRetries, resp.StatusCode)
-			time.Sleep(time.Duration(attempt) * time.Second) // 递增延迟
+			if e := retryDelay(req.Context(), attempt); e != nil {
+				return nil, attempt, e
+			} // 递增延迟
 			continue
 		}
 
 		// 成功或不需要重试，重新包装响应体并返回
-		resp.Body = io.NopCloser(bytes.NewReader(respBody))
+		resp.Body = &responseBuffer{bytes.NewReader(respBody), respBody}
 		if shouldRetry && attempt == maxRetries {
 			logger.Info("❌ 重试 %d 次后仍然失败，终止重试", maxRetries)
 		} else if attempt > 1 {
@@ -389,7 +418,7 @@ func RewriteReasoningEffortNone(body []byte) ([]byte, bool) {
 		return body, false
 	}
 	var req map[string]interface{}
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeJSON(body, &req); err != nil {
 		return body, false
 	}
 	tools := asSlice(req["tools"])
@@ -453,7 +482,7 @@ func rewriteTokenLimitParam(body []byte, from, to string) ([]byte, bool) {
 		return body, false
 	}
 	var reqBody map[string]interface{}
-	if err := json.Unmarshal(body, &reqBody); err != nil {
+	if err := decodeJSON(body, &reqBody); err != nil {
 		return body, false
 	}
 	value, ok := reqBody[from]
@@ -498,7 +527,7 @@ func resolveRouteTarget(keyID, userModel string) (*config.ModelMapping, *config.
 // 400/409/413/422 等请求本身错误不在此列，避免兜底掩盖真正的问题。
 func isFallbackStatus(status int) bool {
 	switch status {
-	case http.StatusUnauthorized,
+	case 529, http.StatusUnauthorized,
 		http.StatusPaymentRequired,
 		http.StatusForbidden,
 		http.StatusNotFound,
@@ -533,107 +562,16 @@ func resolveFallbackTarget(mapping *config.ModelMapping) (*config.Provider, stri
 	return provider, mapping.FallbackProviderModel, true
 }
 
-// buildUpstreamRequest 用「原始请求体」为指定 provider/model 构建一次上游请求。
-// 每次调用都从原始 body 重新解析、替换模型名并做协议转换，保证兜底重试
-// 不会受上一次转换后的请求体影响（例如 Anthropic→OpenAI 转换后再转换回去会失真）。
-// 返回值：请求对象、用于重试的请求体、用于历史记录的请求体。
-func buildUpstreamRequest(c *gin.Context, originalBody []byte, provider *config.Provider, providerModel string, isIncomingOpenAIFormat bool, requestID string) (*http.Request, []byte, string, error) {
-	bodyBytes := originalBody
-	modifiedRequestBody := string(originalBody)
-
-	// 构建目标 URL
-	// 如果 BaseURL 已经是完整路径（包含 /v1/），只替换路径部分；否则拼接路径
-	targetURL := provider.BaseURL
-	if strings.Contains(targetURL, "/v1/") {
-		idx := strings.Index(targetURL, "/v1/")
-		targetURL = targetURL[:idx] + c.Request.URL.Path
-		if c.Request.URL.RawQuery != "" {
-			targetURL += "?" + c.Request.URL.RawQuery
-		}
-	} else {
-		targetURL = strings.TrimSuffix(targetURL, "/") + c.Request.URL.Path
-		if c.Request.URL.RawQuery != "" {
-			targetURL += "?" + c.Request.URL.RawQuery
-		}
-	}
-
-	// 解析请求体、替换模型参数并做格式转换
-	if len(bodyBytes) > 0 && json.Valid(bodyBytes) {
-		var requestBody map[string]interface{}
-		if err := json.Unmarshal(bodyBytes, &requestBody); err == nil {
-			requestBody["model"] = providerModel
-			logger.Info("Replaced with provider model: %s", providerModel)
-
-			if provider.IsOpenAIFormat && !isIncomingOpenAIFormat {
-				logger.Info("Converting Anthropic request to OpenAI format")
-				requestBody = convertClaudeToOpenAI(requestBody)
-				targetURL = provider.ChatEndpointURL()
-			} else if !provider.IsOpenAIFormat && isIncomingOpenAIFormat {
-				logger.Info("Converting OpenAI request to Anthropic format")
-				requestBody = convertOpenAIToClaudeRequest(requestBody)
-				targetURL = provider.ChatEndpointURL()
-			} else if provider.IsOpenAIFormat && isIncomingOpenAIFormat {
-				targetURL = provider.ChatEndpointURL()
-			}
-
-			if applyToolReasoningCompat(requestBody, providerModel, provider.IsOpenAIFormat) {
-				logger.Info("⚠️ 模型 %s 带 tools，已自动关闭 reasoning_effort 以兼容上游", providerModel)
-			}
-
-			bodyBytes, _ = json.Marshal(requestBody)
-			// Claude Code replays its original history on every turn. DeepSeek's
-			// thinking mode rejects completed tool turns from models that emitted
-			// no thinking. Normalize those turns before sending, so every new turn
-			// does not incur a 400 and a compatibility retry at the upstream proxy.
-			thinkingType := asString(asMap(requestBody["thinking"])["type"])
-			if !provider.IsOpenAIFormat && strings.HasPrefix(strings.ToLower(providerModel), "deepseek-") &&
-				(thinkingType == "enabled" || thinkingType == "adaptive") {
-				if patched, ok := quoteForeignToolHistory(bodyBytes); ok {
-					bodyBytes = patched
-					logger.Info("DeepSeek thinking 历史已在转发前兼容，保留推理模式与工具事实 request_id=%s", requestID)
-				}
-			}
-			modifiedRequestBody = string(bodyBytes)
-		}
-	}
-
-	logger.Info("📡 代理转发 - Provider: %s, BaseURL: %s, Path: %s → Target: %s", provider.Name, provider.BaseURL, c.Request.URL.Path, targetURL)
-
-	req, err := http.NewRequest(c.Request.Method, targetURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, nil, "", err
-	}
-
-	// 复制请求头，但替换 API Key
-	for key, values := range c.Request.Header {
-		// 跳过客户端的网关凭证：Authorization 与 x-api-key 都可能是我们的 key，
-		// 绝不能原样透传给上游，否则会把网关密钥泄露给服务商。
-		if strings.EqualFold(key, "Authorization") || strings.EqualFold(key, "X-Api-Key") {
-			continue
-		}
-		for _, value := range values {
-			req.Header.Add(key, value)
-		}
-	}
-
-	// 设置正确的 API Key
-	req.Header.Set("Authorization", "Bearer "+provider.APIKey)
-	req.Header.Set("Content-Type", "application/json")
-	// 把网关的 request id 透传给上游（AI-MANA 代理会写入审计并原样返回），
-	// 便于在 switchai 日志与上游 /admin 之间用同一个 ID 排查路由。
-	req.Header.Set("x-request-id", requestID)
-
-	return req, bodyBytes, modifiedRequestBody, nil
-}
-
 // proxyAttempt 表示一次向某个 provider/model 的转发结果。
 type proxyAttempt struct {
-	resp                *http.Response
-	provider            *config.Provider
-	providerModel       string
-	modifiedRequestBody string
-	retryCount          int
-	err                 error
+	stream, imageRejected, embeddedError bool
+	resp                                 *http.Response
+	provider                             *config.Provider
+	providerModel                        string
+	modifiedRequestBody                  string
+	requestSize                          int64
+	retryCount                           int
+	err                                  error
 }
 
 // doProxyAttempt 构建并发送一次上游请求（内部仍保留原有 3 次重试机制）。
@@ -646,10 +584,14 @@ func doProxyAttempt(c *gin.Context, originalBody []byte, provider *config.Provid
 		return attempt
 	}
 	attempt.modifiedRequestBody = modifiedRequestBody
+	attempt.requestSize = int64(len(bodyForRetry))
 
-	resp, finalAttempt, err := doRequestWithRetry(req, bodyForRetry, provider, 3)
+	in, _ := c.Value("gateway.input").(*gatewayInput)
+	attempt.stream = in != nil && in.stream
+	resp, finalAttempt, err := sendWithRetry(req, bodyForRetry, 3, &attempt)
 	attempt.resp = resp
 	attempt.err = err
+	inspectAttempt(&attempt, in != nil && in.images > 0)
 	if finalAttempt > 0 {
 		attempt.retryCount = finalAttempt - 1
 	}
@@ -683,37 +625,48 @@ func proxyHandler(c *gin.Context) {
 
 	// 检查密钥限额
 	serverKey := config.GetConfig().GetServerKeyByID(keyID)
-	if serverKey != nil {
-		allowed, reason := stats.CheckKeyLimit(keyID,
-			serverKey.DailyReqLimit, serverKey.TotalReqLimit)
-		if !allowed {
-			c.JSON(http.StatusForbidden, gin.H{"error": reason})
-			return
-		}
-	}
-
-	// 检测请求格式：Anthropic 使用 /v1/messages，OpenAI 使用 /v1/chat/completions
-	isIncomingOpenAIFormat := strings.HasPrefix(c.Request.URL.Path, "/v1/chat")
-
-	// 解析请求体以取出 user model（先 read body）
-	bodyBytes, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Failed to read request body"})
+	if serverKey == nil || !serverKey.IsEnabled {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or disabled server key"})
 		return
 	}
-
-	var requestedModel string
-	if len(bodyBytes) > 0 {
-		var probe map[string]interface{}
-		if json.Unmarshal(bodyBytes, &probe) == nil {
-			if m, ok := probe["model"].(string); ok {
-				requestedModel = m
-			}
+	reservation, err := stats.ReserveKeyRequest(keyID, serverKey.DailyReqLimit, serverKey.TotalReqLimit)
+	if err != nil {
+		status := http.StatusForbidden
+		if errors.Is(err, stats.ErrUsageUnavailable) {
+			status = http.StatusServiceUnavailable
 		}
+		c.JSON(status, gin.H{"error": err.Error()})
+		return
 	}
+	defer reservation.Release()
 
-	// userModel 保留用户原始请求的模型名（mapping 之前的值），用于历史记录
-	userModel := requestedModel
+	path := c.Request.URL.Path
+	switch path {
+	case "/v1/messages", "/v1/messages/count_tokens", "/v1/chat/completions", "/v1/responses":
+	default:
+		c.JSON(http.StatusNotFound, gin.H{"error": "unsupported endpoint"})
+		return
+	}
+	isIncomingOpenAIFormat := path == "/v1/chat/completions" || path == "/v1/responses"
+	bodyBytes, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, byteLimit("SWITCHAI_MAX_REQUEST_MIB")))
+	if err != nil {
+		var large *http.MaxBytesError
+		if errors.As(err, &large) {
+			c.JSON(413, gin.H{"error": "request exceeds configured size"})
+		} else {
+			c.JSON(400, gin.H{"error": "failed to read request"})
+		}
+		return
+	}
+	in, err := parseInput(bodyBytes)
+	if err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	c.Set("gateway.input", in)
+	c.Header("X-Request-Id", requestID)
+	userModel := asString(in.payload["model"])
+	isStream := in.stream
 
 	// 严格模式：通过 key + user_model 路由（mapping 同时带回兜底配置）
 	mapping, provider, providerModel, err := resolveRouteTarget(keyID, userModel)
@@ -726,94 +679,82 @@ func proxyHandler(c *gin.Context) {
 		return
 	}
 
-	// 解析原始请求体判断是否流式（两种转发路径共用；不修改 bodyBytes）
-	isStream := false
-	if len(bodyBytes) > 0 && json.Valid(bodyBytes) {
-		var probe map[string]interface{}
-		if json.Unmarshal(bodyBytes, &probe) == nil {
-			if stream, ok := probe["stream"].(bool); ok {
-				isStream = stream
-			}
-		}
-	}
-
 	clientIP := c.ClientIP()
 	fallbackProvider, fallbackModel, hasFallback := resolveFallbackTarget(mapping)
-
-	// Quota gate: 当 provider 的额度被 toggle ON 且任一窗口 >= 阈值时，
-	// 配置了兜底就直接切兜底；否则在 URL 构建之前返回 403，避免继续计费。
-	// 阈值由用户在 UI 配置（默认 99）；防御 <=0 走 DB DEFAULT 99 兜底。
-	threshold := provider.QuotaBlockThreshold
-	if threshold <= 0 {
-		threshold = 99
+	fallbackAvailable := func() bool {
+		if !hasFallback || !endpointSupported(path, fallbackProvider) || providerRateLimitBreaker.isOpen(fallbackProvider.ID) {
+			return false
+		}
+		blocked, _ := quotaBlocked(fallbackProvider)
+		return !blocked
 	}
-
-	var attempt proxyAttempt
-	if blocked, info := quota.IsBlocked(provider.ID, float64(threshold)); blocked {
-		if !hasFallback {
+	blocked, info := quotaBlocked(provider)
+	imageDirect := mapping.FallbackEnabled && mapping.FallbackOnImage && in.images > 0 && path != "/v1/messages/count_tokens"
+	reason := ""
+	switch {
+	case imageDirect:
+		if !fallbackAvailable() {
+			c.JSON(503, gin.H{"error": "configured image fallback unavailable"})
+			return
+		}
+		reason = "image_route"
+	case blocked:
+		if !fallbackAvailable() {
 			windowName := "区间"
 			if info.Window == "weekly" {
 				windowName = "本周"
 			}
-			c.JSON(http.StatusForbidden, gin.H{
-				"error": fmt.Sprintf("上游账户额度不足(%s窗口已用 %.1f%%)，将于 %s 后重置",
-					windowName, info.UsedPercent, info.ResetInHuman),
-				"window":       info.Window,
-				"used_percent": info.UsedPercent,
-				"reset_in_sec": info.ResetInSec,
-			})
+			c.JSON(403, gin.H{"error": fmt.Sprintf("上游账户额度不足(%s窗口已用 %.1f%%)，将于 %s 后重置", windowName, info.UsedPercent, info.ResetInHuman), "window": info.Window, "used_percent": info.UsedPercent, "reset_in_sec": info.ResetInSec})
 			return
 		}
-		// 主 provider 已被本地额度门禁拦截 → 不再打主上游，直接使用兜底（仅一次）。
-		logger.Info("⚠️ 主 provider %s 触发额度门禁，直接切换兜底 → %s: %s",
-			provider.Name, fallbackProvider.Name, fallbackModel)
-		attempt = doProxyAttempt(c, bodyBytes, fallbackProvider, fallbackModel, isIncomingOpenAIFormat, requestID)
-	} else if hasFallback && providerRateLimitBreaker.isOpen(provider.ID) {
-		// 主 provider 连续 429 触发熔断 → 冷却期内直接走兜底，不再请求主上游。
-		logger.Info("⚡ 供应商 %s 处于 429 熔断冷却期，直接使用兜底 → %s: %s",
-			provider.Name, fallbackProvider.Name, fallbackModel)
-		attempt = doProxyAttempt(c, bodyBytes, fallbackProvider, fallbackModel, isIncomingOpenAIFormat, requestID)
-	} else {
+		reason = "quota"
+	case providerRateLimitBreaker.isOpen(provider.ID) && fallbackAvailable():
+		reason = "cooldown"
+	}
+	var attempt proxyAttempt
+	retries := 0
+	if reason == "" {
 		attempt = doProxyAttempt(c, bodyBytes, provider, providerModel, isIncomingOpenAIFormat, requestID)
-
-		// 记录主供应商的 429 连续次数：连续 3 次进入 1 分钟熔断；
-		// 其它结果（成功/非 429 错误/网络错误）会打断连续计数。
-		if attempt.err != nil {
-			providerRateLimitBreaker.recordNon429(provider.ID)
+		if attempt.resp != nil && attempt.resp.StatusCode == 429 {
+			providerRateLimitBreaker.recordPrimary429(provider.ID)
 		} else if attempt.resp != nil {
-			if attempt.resp.StatusCode == http.StatusTooManyRequests {
-				if opened := providerRateLimitBreaker.recordPrimary429(provider.ID); opened {
-					logger.Info("🔌 供应商 %s 连续 %d 次 429，进入 %s 熔断（期间直接走兜底）",
-						provider.Name, rateLimitBreakerThreshold, rateLimitBreakerCooldown)
-				}
-			} else {
-				providerRateLimitBreaker.recordNon429(provider.ID)
-			}
+			providerRateLimitBreaker.recordNon429(provider.ID)
 		}
-
-		// 主目标不可用（网络错误/指定错误码）且配置了兜底 → 只切换一次。
-		needFallback := attempt.err != nil ||
-			(attempt.resp != nil && isFallbackStatus(attempt.resp.StatusCode))
-		if needFallback && hasFallback {
-			status := 0
+		// The primary request may have taken long enough for the fallback
+		// account's quota or cooldown to change.
+		if (attempt.err != nil || attempt.imageRejected || (!attempt.embeddedError && isFallbackStatus(attempt.resp.StatusCode))) && fallbackAvailable() {
+			reason = attemptReason(attempt)
+			retries = attempt.retryCount
 			if attempt.resp != nil {
-				status = attempt.resp.StatusCode
 				attempt.resp.Body.Close()
 			}
-			logger.Info("⚠️ 主模型不可用(provider=%s status=%d err=%v)，兜底切换一次 → %s: %s",
-				provider.Name, status, attempt.err, fallbackProvider.Name, fallbackModel)
-			attempt = doProxyAttempt(c, bodyBytes, fallbackProvider, fallbackModel, isIncomingOpenAIFormat, requestID)
 		}
 	}
-
+	if reason != "" {
+		if c.Request.Context().Err() != nil {
+			return
+		}
+		logger.Info("fallback request_id=%s reason=%s images=%d target=%s model=%s", requestID, reason, in.images, fallbackProvider.ID, fallbackModel)
+		attempt = doProxyAttempt(c, bodyBytes, fallbackProvider, fallbackModel, isIncomingOpenAIFormat, requestID)
+		attempt.retryCount += retries
+	}
 	if attempt.err != nil {
-		logger.Error("❌ Proxy error after retries: %v", attempt.err)
-		c.JSON(http.StatusBadGateway, gin.H{"error": "Failed to proxy request after retries"})
+		if c.Request.Context().Err() != nil {
+			return
+		}
+		if errors.Is(attempt.err, errImageConversion) || errors.Is(attempt.err, errEndpoint) {
+			c.JSON(400, gin.H{"error": attempt.err.Error()})
+			return
+		}
+		logger.Error("proxy failed request_id=%s err=%v", requestID, attempt.err)
+		c.JSON(502, gin.H{"error": "Failed to proxy request after retries"})
 		return
 	}
+	// Release the parsed conversation before a long response.
+	c.Set("gateway.input", nil)
 	resp := attempt.resp
 	defer resp.Body.Close()
-
+	logger.Info("route request_id=%s images=%d fallback=%t reason=%s status=%d", requestID, in.images, reason != "", reason, resp.StatusCode)
 	// 兜底生效时，后续响应处理与历史统计使用实际生效的 provider/model。
 	provider = attempt.provider
 	providerModel = attempt.providerModel
@@ -828,7 +769,7 @@ func proxyHandler(c *gin.Context) {
 	// Go 的 http.Client 会自动解压 gzip，所以不应该转发 Content-Encoding
 	for key, values := range resp.Header {
 		// 跳过这些头，因为内容已经被自动解压或长度会改变
-		if key == "Content-Encoding" || key == "Content-Length" {
+		if key == "Content-Encoding" || key == "Content-Length" || key == "X-Request-Id" || key == "Connection" {
 			continue
 		}
 		for _, value := range values {
@@ -838,18 +779,18 @@ func proxyHandler(c *gin.Context) {
 
 	// 处理流式响应。上游返回错误或 JSON 时按非流式透传/转换，
 	// 避免转换器把错误体当成事件流吞掉。
-	contentType := resp.Header.Get("Content-Type")
-	if isStream && resp.StatusCode < http.StatusBadRequest && !strings.Contains(contentType, "application/json") {
-		handleStreamResponse(c, resp, provider, requestID, startTime, c.Request.Method, c.Request.URL.Path, modifiedRequestBody, c.Request.Header, requestedModel, actualModel, userModel, keyID, clientIP, isIncomingOpenAIFormat, retryCount)
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	if resp.StatusCode < 400 && (strings.Contains(contentType, "text/event-stream") || isStream && !strings.Contains(contentType, "json")) {
+		handleStreamResponse(c, resp, provider, requestID, startTime, c.Request.Method, c.Request.URL.Path, modifiedRequestBody, c.Request.Header, attempt.requestSize, actualModel, userModel, keyID, clientIP, isIncomingOpenAIFormat, retryCount, reservation)
 		return
 	}
 
 	// 处理非流式响应
-	handleNonStreamResponse(c, resp, provider, requestID, startTime, c.Request.Method, c.Request.URL.Path, modifiedRequestBody, c.Request.Header, requestedModel, actualModel, userModel, keyID, clientIP, isIncomingOpenAIFormat, retryCount)
+	handleNonStreamResponse(c, resp, provider, requestID, startTime, c.Request.Method, c.Request.URL.Path, modifiedRequestBody, c.Request.Header, attempt.requestSize, actualModel, userModel, keyID, clientIP, isIncomingOpenAIFormat, retryCount, reservation)
 }
 
 // handleStreamResponse 处理流式响应（SSE）
-func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.Provider, requestID string, startTime time.Time, method, path, requestBody string, requestHeaders http.Header, requestedModel, actualModel, userModel string, keyID, clientIP string, isIncomingOpenAIFormat bool, retryCount int) {
+func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.Provider, requestID string, startTime time.Time, method, path, requestBody string, requestHeaders http.Header, requestSize int64, actualModel, userModel string, keyID, clientIP string, isIncomingOpenAIFormat bool, retryCount int, reservation *stats.KeyReservation) {
 	var firstTokenTime time.Time
 
 	c.Status(resp.StatusCode)
@@ -864,26 +805,14 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 		return
 	}
 
-	// 根据 Content-Encoding 处理解压
-	var reader io.Reader = resp.Body
-	contentEncoding := resp.Header.Get("Content-Encoding")
-	if contentEncoding != "" && contentEncoding != "identity" {
-		if decompressed, err := decompressResponse(resp.Body, contentEncoding); err == nil {
-			reader = bytes.NewReader(decompressed)
-			logger.Info("Decompressed stream response with %s, decompressed size: %d",
-				contentEncoding, len(decompressed))
-		} else {
-			logger.Error("❌ 解压流式响应失败: %v, Content-Encoding: %s", err, contentEncoding)
-		}
-	}
-
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), int(byteLimit("SWITCHAI_MAX_RESPONSE_MIB")))
 	var inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int
 	var model string
-	firstToken := true
 	var responseBody strings.Builder
+	var responseSize int64
+	status := resp.StatusCode
+	completed, upstreamFailed, writeFailed := false, false, false
 
 	// 请求格式与提供商格式不一致时，需要状态化转换流式事件：
 	//   provider 是 OpenAI 格式：上游 OpenAI SSE -> 客户端 Anthropic SSE
@@ -903,14 +832,17 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 		if frame == "" {
 			return true
 		}
-		if _, err := c.Writer.Write([]byte(frame)); err != nil {
+		if _, err := io.WriteString(c.Writer, frame); err != nil {
+			writeFailed = true
 			return false
 		}
 		flusher.Flush()
-		responseBody.WriteString(frame)
-		if firstToken {
-			firstTokenTime = time.Now()
-			firstToken = false
+		responseSize += int64(len(frame))
+		if responseSize <= history.MaxStoredBody {
+			responseBody.WriteString(frame)
+		} else if responseBody.Len() != len(history.OmittedBody) || responseBody.String() != history.OmittedBody {
+			responseBody.Reset()
+			responseBody.WriteString(history.OmittedBody)
 		}
 		return true
 	}
@@ -925,70 +857,102 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 	}
 
 	for scanner.Scan() {
-		line := strings.TrimRight(string(scanner.Bytes()), "\r")
-
-		if needsConversion {
-			// 转换模式只消费 data: 负载；event: 行和空行由转换器重新生成。
-			data, ok := sseDataPayload(line)
-			if !ok {
-				continue
-			}
-			if data == "[DONE]" {
-				if o2c != nil && !writeFrames(o2c.Finish()) {
-					return
-				}
-				if c2o != nil && !writeFrames(c2o.Finish()) {
-					return
-				}
-				continue
-			}
-			if o2c != nil {
-				if !writeFrames(o2c.Feed(data)) {
-					return
-				}
-			} else {
-				if !writeFrames(c2o.Feed(data)) {
-					return
-				}
+		line := scanner.Text()
+		data, hasData := sseDataPayload(line)
+		if !needsConversion && !writeFrame(line+"\n") {
+			break
+		}
+		if !hasData || data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			completed = true
+			if needsConversion {
+				break
 			}
 			continue
 		}
-
-		// 格式一致，原样转发。
-		if _, err := c.Writer.Write([]byte(line + "\n")); err != nil {
-			return
+		var event map[string]any
+		if err := json.Unmarshal([]byte(data), &event); err != nil {
+			if needsConversion {
+				break
+			}
+			continue
 		}
-		flusher.Flush()
-		responseBody.WriteString(line)
-		responseBody.WriteString("\n")
-
-		if firstToken {
+		kind := asString(event["type"])
+		if event["error"] != nil || kind == "error" || kind == "response.failed" {
+			upstreamFailed = true
+		}
+		if kind == "message_stop" || kind == "response.completed" {
+			completed = true
+		}
+		choices := asSlice(event["choices"])
+		var delta map[string]any
+		if len(choices) > 0 {
+			choice := asMap(choices[0])
+			delta = asMap(choice["delta"])
+			if choice["finish_reason"] != nil {
+				completed = true
+			}
+		}
+		if firstTokenTime.IsZero() && (kind == "content_block_delta" || kind == "response.output_text.delta" || asString(delta["content"]) != "" || asString(delta["reasoning_content"]) != "" || len(asSlice(delta["tool_calls"])) > 0) {
 			firstTokenTime = time.Now()
-			firstToken = false
 		}
-
-		if data, ok := sseDataPayload(line); ok && data != "[DONE]" {
-			var streamData map[string]interface{}
-			if err := json.Unmarshal([]byte(data), &streamData); err == nil {
-				if m, ok := streamData["model"].(string); ok && m != "" {
-					model = m
-				}
-				snap := extractStreamUsage(streamData, provider.IsOpenAIFormat)
-				snap.apply(&inputTokens, &outputTokens, &cacheReadTokens, &cacheWriteTokens)
+		if !needsConversion {
+			if m := asString(event["model"]); m != "" {
+				model = m
+			}
+			snap := extractStreamUsage(event, provider.IsOpenAIFormat)
+			snap.apply(&inputTokens, &outputTokens, &cacheReadTokens, &cacheWriteTokens)
+			continue
+		}
+		if o2c != nil {
+			if !writeFrames(o2c.feedChunk(event)) {
+				break
+			}
+			if o2c.finished {
+				upstreamFailed = true
+				break
+			}
+		} else {
+			if !writeFrames(c2o.feedEvent(event)) {
+				break
+			}
+			if c2o.finished {
+				break
 			}
 		}
 	}
-
-	if o2c != nil {
-		if !writeFrames(o2c.Finish()) {
-			return
+	switch {
+	case writeFailed || c.Request.Context().Err() != nil:
+		status = 499
+	case upstreamFailed:
+		status = http.StatusBadGateway
+	case scanner.Err() != nil || !completed:
+		status = http.StatusBadGateway
+		logger.Error("incomplete upstream stream request_id=%s err=%v", requestID, scanner.Err())
+		if !c.Writer.Written() {
+			c.Status(status)
 		}
+		failure := map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "upstream stream incomplete or event too large"}}
+		if isIncomingOpenAIFormat {
+			writeFrame(openAIStreamFrame(failure))
+		} else {
+			writeFrame(anthropicSSEFrame("error", failure))
+		}
+	case o2c != nil:
+		if !writeFrames(o2c.Finish()) {
+			status = 499
+		}
+	case c2o != nil:
+		if !writeFrames(c2o.Finish()) {
+			status = 499
+		}
+	}
+	if o2c != nil {
 		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens = o2c.Usage()
 		model = o2c.ModelName()
 	} else if c2o != nil {
-		if !writeFrames(c2o.Finish()) {
-			return
-		}
 		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens = c2o.Usage()
 		model = c2o.ModelName()
 	}
@@ -1010,8 +974,8 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 	}
 
 	// 始终记录统计信息
-	stats.RecordUsage(provider.ID, provider.Name, model, userModel, "stream", "claude",
-		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, duration, timeToFirst, keyID, clientIP)
+	reservation.RecordUsage(provider.ID, provider.Name, model, userModel, "stream", "claude",
+		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, duration, timeToFirst, clientIP)
 
 	// Save to history
 	history.AddRecord(history.RequestRecord{
@@ -1024,14 +988,14 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 		Provider:         provider.Name,
 		Model:            model,
 		UserModel:        userModel,
-		StatusCode:       resp.StatusCode,
+		StatusCode:       status,
 		Duration:         duration,
 		RequestBody:      requestBody,
 		ResponseBody:     responseBody.String(),
 		RequestHeaders:   requestHeaders,
 		ResponseHeaders:  resp.Header,
-		RequestSize:      int64(len(requestBody)),
-		ResponseSize:     int64(responseBody.Len()),
+		RequestSize:      requestSize,
+		ResponseSize:     responseSize,
 		InputTokens:      inputTokens,
 		OutputTokens:     outputTokens,
 		CacheReadTokens:  cacheReadTokens,
@@ -1041,72 +1005,60 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 	})
 }
 
-// decompressResponse 根据 Content-Encoding 解压响应内容
-func decompressResponse(body io.Reader, contentEncoding string) ([]byte, error) {
-	switch strings.ToLower(contentEncoding) {
+// openResponseBody wraps decoders without reading the stream to EOF.
+func openResponseBody(resp *http.Response) error {
+	original := resp.Body
+	reader := &idleReader{ReadCloser: original}
+	encoding := strings.ToLower(resp.Header.Get("Content-Encoding"))
+	var decoded io.ReadCloser
+	var err error
+	switch encoding {
+	case "", "identity":
+		resp.Body = reader
+		return nil
 	case "gzip":
-		gzReader, err := gzip.NewReader(body)
-		if err != nil {
-			return nil, err
-		}
-		defer gzReader.Close()
-		return io.ReadAll(gzReader)
+		decoded, err = gzip.NewReader(reader)
 	case "deflate":
-		flateReader := flate.NewReader(body)
-		defer flateReader.Close()
-		return io.ReadAll(flateReader)
+		decoded = flate.NewReader(reader)
 	case "zlib":
-		zlibReader, err := zlib.NewReader(body)
-		if err != nil {
-			return nil, err
-		}
-		defer zlibReader.Close()
-		return io.ReadAll(zlibReader)
+		decoded, err = zlib.NewReader(reader)
 	case "br":
-		return io.ReadAll(brotli.NewReader(body))
+		decoded = io.NopCloser(brotli.NewReader(reader))
 	default:
-		// 未知的编码格式或无编码，直接返回原始内容
-		return io.ReadAll(body)
+		return fmt.Errorf("unsupported upstream content encoding %q", encoding)
 	}
+	if err != nil {
+		return err
+	}
+	resp.Body = &streamBody{decoded, closeBoth{decoded, original}}
+	resp.Header.Del("Content-Encoding")
+	return nil
 }
 
-// handleNonStreamResponse 处理非流式响应
-func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *config.Provider, requestID string, startTime time.Time, method, path, requestBody string, requestHeaders http.Header, requestedModel, actualModel, userModel string, keyID, clientIP string, isIncomingOpenAIFormat bool, retryCount int) {
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		logger.Error("❌ 读取响应体失败: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read response"})
+type idleReader struct{ io.ReadCloser }
+
+func (r *idleReader) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(3*time.Minute, func() { r.Close() })
+	defer timer.Stop()
+	return r.ReadCloser.Read(p)
+}
+
+type closeBoth struct{ decoder, body io.Closer }
+
+func (c closeBoth) Close() error { return errors.Join(c.decoder.Close(), c.body.Close()) }
+
+func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *config.Provider, requestID string, startTime time.Time, method, path, requestBody string, requestHeaders http.Header, requestSize int64, actualModel, userModel string, keyID, clientIP string, isIncomingOpenAIFormat bool, retryCount int, reservation *stats.KeyReservation) {
+	buffer, ok := resp.Body.(*responseBuffer)
+	if !ok {
+		c.JSON(502, gin.H{"error": "unexpected response type"})
 		return
 	}
-
-	// 打印响应基本信息
-	logger.Info("📥 响应信息 - Status: %d, Content-Type: %s, Content-Encoding: %s, Body大小: %d",
-		resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"), len(respBody))
-
-	// 根据 Content-Encoding 尝试解压
-	contentEncoding := resp.Header.Get("Content-Encoding")
-	if contentEncoding != "" && contentEncoding != "identity" {
-		if decompressed, err := decompressResponse(bytes.NewReader(respBody), contentEncoding); err == nil {
-			respBody = decompressed
-			logger.Info("✅ 解压成功: %s, 原始大小: %d, 解压后大小: %d",
-				contentEncoding, len(respBody), len(decompressed))
-		} else {
-			logger.Error("❌ 解压失败: %v, Content-Encoding: %s", err, contentEncoding)
-		}
-	}
-
-	// 打印响应体前200字节用于调试
-	respPreview := respBody
-	if len(respPreview) > 200 {
-		respPreview = respPreview[:200]
-	}
-	logger.Info("📄 响应体预览: %s", string(respPreview))
-
+	respBody := buffer.data
 	model := actualModel
 	var inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int
 
 	// 解析响应以获取 token 使用情况和模型信息
-	var responseBodyForHistory string
+	responseBodyForHistory := historyBody(respBody)
 	if resp.StatusCode == 200 && len(respBody) > 0 {
 		if m, in, out, cacheRead, cacheWrite := extractResponseUsage(respBody, provider.IsOpenAIFormat); m != "" || in+out+cacheRead+cacheWrite > 0 {
 			if m != "" {
@@ -1117,7 +1069,6 @@ func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *conf
 			logger.Info("✅ JSON解析成功 - Model: %s, InputTokens: %d, OutputTokens: %d, CacheRead: %d, CacheWrite: %d",
 				model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens)
 		}
-		responseBodyForHistory = string(respBody)
 	}
 
 	// 如果模型仍然为空，使用默认值
@@ -1127,8 +1078,8 @@ func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *conf
 
 	// 记录统计信息
 	duration := time.Since(startTime).Milliseconds()
-	stats.RecordUsage(provider.ID, provider.Name, model, userModel, "non-stream", "claude",
-		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, duration, 0, keyID, clientIP)
+	reservation.RecordUsage(provider.ID, provider.Name, model, userModel, "non-stream", "claude",
+		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, duration, 0, clientIP)
 
 	// Save to history
 	history.AddRecord(history.RequestRecord{
@@ -1147,7 +1098,7 @@ func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *conf
 		ResponseBody:     responseBodyForHistory,
 		RequestHeaders:   requestHeaders,
 		ResponseHeaders:  resp.Header,
-		RequestSize:      int64(len(requestBody)),
+		RequestSize:      requestSize,
 		ResponseSize:     int64(len(respBody)),
 		InputTokens:      inputTokens,
 		OutputTokens:     outputTokens,
@@ -1163,7 +1114,7 @@ func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *conf
 		if !provider.IsOpenAIFormat && isIncomingOpenAIFormat {
 			// 提供商是 Anthropic 格式，请求是 OpenAI 格式，响应是 Anthropic，需要转为 OpenAI
 			var claudeResp map[string]interface{}
-			if json.Unmarshal(respBody, &claudeResp) == nil {
+			if decodeJSON(respBody, &claudeResp) == nil {
 				openaiResp := convertClaudeToOpenAIResponse(claudeResp)
 				if converted, err := json.Marshal(openaiResp); err == nil {
 					respBody = converted
@@ -1173,7 +1124,7 @@ func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *conf
 		} else if provider.IsOpenAIFormat && !isIncomingOpenAIFormat {
 			// 提供商是 OpenAI 格式，请求是 Anthropic 格式，响应是 OpenAI，需要转为 Anthropic
 			var openaiResp map[string]interface{}
-			if json.Unmarshal(respBody, &openaiResp) == nil {
+			if decodeJSON(respBody, &openaiResp) == nil {
 				claudeResp := convertOpenAIToClaude(openaiResp)
 				if converted, err := json.Marshal(claudeResp); err == nil {
 					respBody = converted

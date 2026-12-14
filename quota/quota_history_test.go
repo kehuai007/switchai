@@ -48,10 +48,6 @@ func setupTestDB(t *testing.T) (*sql.DB, func()) {
 
 	prevHistory := historyDB
 	setHistoryDBForTest(hdb)
-	// Reset historyOnce so a future InitHistory call (e.g. from the
-	// production code path) would not skip due to a prior init.
-	prevOnce := historyOnce
-	resetHistoryOnceForTest()
 
 	// Open stats DB (for QueryTokenHistory which reads from it).
 	statsPath := filepath.Join(tmpDir, "stats.db")
@@ -66,7 +62,6 @@ func setupTestDB(t *testing.T) (*sql.DB, func()) {
 
 	cleanup := func() {
 		setHistoryDBForTest(prevHistory)
-		historyOnce = prevOnce
 		// Reset injection flag so the next test gets a fresh init.
 		resetStatsDBInjectionForTest()
 		_ = hdb.Close()
@@ -136,7 +131,7 @@ func TestQueryQuotaHistory_Aggregates7dTo5Min(t *testing.T) {
 	defer cleanup()
 
 	pid := "test-prov-agg"
-	base := time.Now().Add(-6 * time.Hour).Unix() / 10 * 10
+	base := time.Now().Add(-6*time.Hour).Unix() / 10 * 10
 	for i := 0; i < 30; i++ {
 		recordQuotaSnapshotForTest(pid, "interval",
 			base+int64(i)*10, float64(i), 0, 0)

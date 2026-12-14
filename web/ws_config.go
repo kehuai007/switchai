@@ -4,6 +4,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -17,6 +18,7 @@ type ConfigEvent struct {
 
 type ConfigBroadcaster struct {
 	mu      sync.RWMutex
+	writeMu sync.Mutex
 	clients map[*websocket.Conn]bool
 }
 
@@ -37,15 +39,21 @@ func (cb *ConfigBroadcaster) RemoveClient(conn *websocket.Conn) {
 }
 
 func (cb *ConfigBroadcaster) Broadcast(event ConfigEvent) {
+	cb.writeMu.Lock()
+	defer cb.writeMu.Unlock()
 	cb.mu.RLock()
-	var dead []*websocket.Conn
+	var conns, dead []*websocket.Conn
 	for conn := range cb.clients {
+		conns = append(conns, conn)
+	}
+	cb.mu.RUnlock()
+	for _, conn := range conns {
+		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		if err := conn.WriteJSON(event); err != nil {
 			log.Printf("ws_config broadcast error: %v", err)
 			dead = append(dead, conn)
 		}
 	}
-	cb.mu.RUnlock()
 
 	if len(dead) > 0 {
 		cb.mu.Lock()

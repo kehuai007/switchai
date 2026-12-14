@@ -239,8 +239,8 @@ func TestConvertOpenAIToClaudeRequest(t *testing.T) {
 	if toolUse["type"] != "tool_use" || toolUse["id"] != "c1" || toolUse["name"] != "calc" {
 		t.Errorf("tool_use = %#v", toolUse)
 	}
-	if in := asMap(toolUse["input"]); in["x"] != float64(1) {
-		t.Errorf("tool_use input = %#v", in)
+	if n, ok := asInt(asMap(toolUse["input"])["x"]); !ok || n != 1 {
+		t.Errorf("tool_use input = %#v", toolUse["input"])
 	}
 
 	toolResultMsg := asMap(msgs[2])
@@ -327,7 +327,7 @@ func TestResponseConversions(t *testing.T) {
 		t.Errorf("tool_calls = %#v", calls)
 	}
 	usage := asMap(o["usage"])
-	if got, _ := asInt(usage["prompt_tokens"]); got != 10 {
+	if got, _ := asInt(usage["prompt_tokens"]); got != 13 {
 		t.Errorf("prompt_tokens = %v", usage["prompt_tokens"])
 	}
 	if got, _ := asInt(asMap(usage["prompt_tokens_details"])["cached_tokens"]); got != 3 {
@@ -355,10 +355,11 @@ func TestResponseConversions(t *testing.T) {
 	if len(blocks) != 2 || asString(asMap(blocks[0])["type"]) != "text" || asString(asMap(blocks[1])["type"]) != "tool_use" {
 		t.Errorf("claude content = %#v", blocks)
 	}
-	if in := asMap(asMap(blocks[1])["input"]); in["x"] != float64(3) {
+	in := asMap(asMap(blocks[1])["input"])
+	if x, ok := asInt(in["x"]); !ok || x != 3 {
 		t.Errorf("tool input = %#v", in)
 	}
-	if got, _ := asInt(asMap(c["usage"])["input_tokens"]); got != 7 {
+	if got, _ := asInt(asMap(c["usage"])["input_tokens"]); got != 5 {
 		t.Errorf("input_tokens = %v", c["usage"])
 	}
 	if got, _ := asInt(asMap(c["usage"])["cache_read_input_tokens"]); got != 2 {
