@@ -828,7 +828,9 @@ func activateProvider(c *gin.Context) {
 	})
 }
 
-// testProvider 测试提供商连接，发送 "hi" 消息
+var connectionTestClient = &http.Client{Timeout: 5 * time.Minute}
+
+// testProvider 测试提供商连接。
 func testProvider(c *gin.Context) {
 	id := c.Param("id")
 	cfg := config.GetConfig()
@@ -906,7 +908,6 @@ func testProvider(c *gin.Context) {
 		log.Printf("🔗 Claude format, targetURL: %s", targetURL)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
 	sendTestRequest := func(payload []byte) (*http.Response, []byte, error) {
 		r, err := http.NewRequest("POST", targetURL, bytes.NewReader(payload))
 		if err != nil {
@@ -917,7 +918,7 @@ func testProvider(c *gin.Context) {
 		if !isOpenAIFormat {
 			r.Header.Set("anthropic-version", "2023-06-01")
 		}
-		resp, err := client.Do(r)
+		resp, err := connectionTestClient.Do(r)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1084,8 +1085,7 @@ func testServerKey(c *gin.Context) {
 		testReq.Header.Set("anthropic-version", "2023-06-01")
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(testReq)
+	resp, err := connectionTestClient.Do(testReq)
 	if err != nil {
 		log.Printf("❌ Server-key test connection failed: %v", err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "Connection failed: " + err.Error()})

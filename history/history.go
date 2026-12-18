@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -335,8 +336,31 @@ func buildBroadcastMessage(record RequestRecord) gin.H {
 	}
 }
 
+// Client metadata is optional and untrusted. Keep only a single product name
+// or version, never arbitrary client attributes, session IDs or credentials.
+var clientProduct = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,63}$`)
+var clientVersion = regexp.MustCompile(`^[vV]?[0-9]{1,10}(\.[0-9]{1,10}){1,3}([-+][A-Za-z0-9.+-]{1,40})?$`)
+
+func clientHeaderAllowed(key string, v any) bool {
+	// net/http stores slices. Older rows may store scalar strings.
+	if values, ok := v.([]any); ok && len(values) == 1 {
+		v = values[0]
+	}
+	value, ok := v.(string)
+	if !ok {
+		return false
+	}
+	switch key {
+	case "originator", "x-client-name":
+		return clientProduct.MatchString(value)
+	case "version", "x-client-version", "x-codex-version", "x-codex-client-version", "x-claude-code-version", "x-claude-cli-version":
+		return clientVersion.MatchString(value)
+	}
+	return false
+}
+
 // Store a small allowlist. Apply it to old records on read as well.
-func safeHeaders(v any) any {
+func safeHeaders(v any, request bool) any {
 	if v == nil {
 		return nil
 	}
@@ -345,11 +369,14 @@ func safeHeaders(v any) any {
 	if json.Unmarshal(data, &headers) != nil {
 		return nil
 	}
-	for k := range headers {
-		switch strings.ToLower(k) {
+	for k, value := range headers {
+		key := strings.ToLower(k)
+		switch key {
 		case "content-type", "user-agent", "accept", "content-length", "anthropic-version", "x-request-id", "request-id":
 		default:
-			delete(headers, k)
+			if !request || !clientHeaderAllowed(key, value) {
+				delete(headers, k)
+			}
 		}
 	}
 	return headers
@@ -362,8 +389,8 @@ func AddRecord(record RequestRecord) {
 	if db == nil {
 		return
 	}
-	record.RequestHeaders = safeHeaders(record.RequestHeaders)
-	record.ResponseHeaders = safeHeaders(record.ResponseHeaders)
+	record.RequestHeaders = safeHeaders(record.RequestHeaders, true)
+	record.ResponseHeaders = safeHeaders(record.ResponseHeaders, false)
 	if len(record.RequestBody) > MaxStoredBody {
 		record.RequestBody = OmittedBody
 	}
@@ -528,11 +555,11 @@ func GetRecords(page, pageSize int) ([]RequestRecord, int) {
 
 		if reqHeaders.Valid {
 			json.Unmarshal([]byte(reqHeaders.String), &r.RequestHeaders)
-			r.RequestHeaders = safeHeaders(r.RequestHeaders)
+			r.RequestHeaders = safeHeaders(r.RequestHeaders, true)
 		}
 		if respHeaders.Valid {
 			json.Unmarshal([]byte(respHeaders.String), &r.ResponseHeaders)
-			r.ResponseHeaders = safeHeaders(r.ResponseHeaders)
+			r.ResponseHeaders = safeHeaders(r.ResponseHeaders, false)
 		}
 
 		records = append(records, r)
@@ -663,11 +690,11 @@ func GetRecord(id string) *RequestRecord {
 
 	if reqHeaders.Valid {
 		json.Unmarshal([]byte(reqHeaders.String), &r.RequestHeaders)
-		r.RequestHeaders = safeHeaders(r.RequestHeaders)
+		r.RequestHeaders = safeHeaders(r.RequestHeaders, true)
 	}
 	if respHeaders.Valid {
 		json.Unmarshal([]byte(respHeaders.String), &r.ResponseHeaders)
-		r.ResponseHeaders = safeHeaders(r.ResponseHeaders)
+		r.ResponseHeaders = safeHeaders(r.ResponseHeaders, false)
 	}
 
 	return &r

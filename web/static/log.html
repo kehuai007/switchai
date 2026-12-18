@@ -59,6 +59,7 @@
         .token-value.cost { color: #ffd700; }
     </style>
     <link rel="stylesheet" href="/static/app.css">
+    <link rel="stylesheet" href="/static/body-reader.css">
     <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
 </head>
 <body class="log-page">
@@ -159,7 +160,7 @@
     </div>
 
     <!-- Modal for request details -->
-    <div id="detailModal" class="modal">
+    <div id="detailModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
         <div class="modal-content">
             <div class="modal-header">
                 <h2 id="modalTitle">请求详情</h2>
@@ -172,6 +173,7 @@
         </div>
     </div>
 
+    <script src="/static/body-reader.js"></script>
     <script>
         let ws;
         let wsStats;
@@ -554,6 +556,7 @@
         async function showDetail(id) {
             try {
                 const res = await fetch(`/api/history/${id}`);
+                if (!res.ok) throw new Error('无法获取请求记录 (' + res.status + ')');
                 const record = await res.json();
                 currentDetailRecord = record;
                 document.getElementById('detailDownloadBtn').classList.remove('hidden');
@@ -561,126 +564,131 @@
                 document.getElementById('modalTitle').textContent = '请求详情';
                 const keyRemark = getKeyRemark(record.key_id);
                 const modalBody = document.getElementById('modalBody');
+                const success = record.status_code >= 200 && record.status_code < 300;
                 modalBody.innerHTML = `
-                    <div class="detail-section">
-                        <h3>基本信息</h3>
-                        <div class="detail-grid">
-                            <div class="detail-item">
-                                <div class="detail-label">请求时间</div>
-                                <div class="detail-value">${formatTime(record.timestamp)}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">请求ID</div>
-                                <div class="detail-value" style="font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; cursor: pointer;" title="点击复制" onclick="copyText('${record.id}')">${record.id || '-'}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">上游请求ID</div>
-                                <div class="detail-value" style="font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px;">${headerValue(record.response_headers, 'x-request-id') || '-'}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">密钥</div>
-                                <div class="detail-value"><span class="log-link" onclick="showKeyDetail('${record.key_id}')">${keyRemark}</span></div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">客户端IP</div>
-                                <div class="detail-value">${record.client_ip || '-'}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">请求方法</div>
-                                <div class="detail-value">${record.method || '-'}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">请求路径</div>
-                                <div class="detail-value">${record.path}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">供应商</div>
-                                <div class="detail-value">${record.provider || '-'}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">用户模型</div>
-                                <div class="detail-value">${record.user_model || '-'}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">模型</div>
-                                <div class="detail-value">${record.model || '-'}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">状态码</div>
-                                <div class="detail-value">${record.status_code}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">耗时</div>
-                                <div class="detail-value">${formatDuration(record.duration_ms)}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">重试次数</div>
-                                <div class="detail-value">${record.retry_count > 0 ? `<span class="badge badge-retry">${record.retry_count}</span>` : '0'}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">请求大小</div>
-                                <div class="detail-value">${formatBytes(record.request_size || 0)}</div>
-                            </div>
-                            <div class="detail-item">
-                                <div class="detail-label">响应大小</div>
-                                <div class="detail-value">${formatBytes(record.response_size || 0)}</div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="detail-section">
-                        <h3>密钥用量</h3>
-                        <div class="token-summary-box">
-                            <div class="token-item">
-                                <div class="token-label">输入 Token</div>
-                                <div class="token-value">${formatToken(record.input_tokens || 0)}</div>
-                            </div>
-                            <div class="token-divider"></div>
-                            <div class="token-item">
-                                <div class="token-label">输出 Token</div>
-                                <div class="token-value">${formatToken(record.output_tokens || 0)}</div>
-                            </div>
-                            <div class="token-divider"></div>
-                            <div class="token-item">
-                                <div class="token-label">缓存读</div>
-                                <div class="token-value">${formatToken(record.cache_read_tokens || 0)}</div>
-                            </div>
-                            <div class="token-divider"></div>
-                            <div class="token-item">
-                                <div class="token-label">缓存写</div>
-                                <div class="token-value">${formatToken(record.cache_write_tokens || 0)}</div>
-                            </div>
-                            <div class="token-divider"></div>
-                            <div class="token-item">
-                                <div class="token-label">缓存命中率</div>
-                                <div class="token-value">${formatPercent(cacheHitRate(record.input_tokens, record.cache_read_tokens, record.cache_write_tokens))}</div>
-                            </div>
-                            <div class="token-divider"></div>
-                            <div class="token-item">
-                                <div class="token-label">总 Token</div>
-                                <div class="token-value">${formatToken(record.total_tokens || 0)}</div>
+                    <details class="reader-info">
+                        <summary>
+                            <span class="reader-status ${success ? 'is-ok' : ''}">${escapeHtml(record.status_code || '—')}</span>
+                            <strong>${escapeHtml(record.model || record.user_model || '未知模型')}</strong>
+                            <span>${formatDuration(Number(record.duration_ms || 0))}</span>
+                            <span class="reader-total">${Number(record.total_tokens || 0).toLocaleString()} Token</span>
+                            <span class="reader-info-label">基本信息与用量</span>
+                        </summary>
+                        <div class="detail-section">
+                            <h3>基本信息</h3>
+                            <div class="detail-grid">
+                                <div class="detail-item">
+                                    <div class="detail-label">请求时间</div>
+                                    <div class="detail-value">${formatTime(record.timestamp)}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">请求ID</div>
+                                    <div class="detail-value" style="font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; cursor: pointer;" title="点击复制" id="detailRequestId">${escapeHtml(record.id || '-')}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">上游请求ID</div>
+                                    <div class="detail-value" style="font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px;">${escapeHtml(headerValue(record.response_headers, 'x-request-id') || '-')}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">密钥</div>
+                                    <div class="detail-value"><button type="button" class="log-link" id="detailKey">${escapeHtml(keyRemark)}</button></div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">客户端IP</div>
+                                    <div class="detail-value">${escapeHtml(record.client_ip || '-')}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">请求方法</div>
+                                    <div class="detail-value">${escapeHtml(record.method || '-')}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">请求路径</div>
+                                    <div class="detail-value">${escapeHtml(record.path)}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">供应商</div>
+                                    <div class="detail-value">${escapeHtml(record.provider || '-')}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">用户模型</div>
+                                    <div class="detail-value">${escapeHtml(record.user_model || '-')}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">模型</div>
+                                    <div class="detail-value">${escapeHtml(record.model || '-')}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">状态码</div>
+                                    <div class="detail-value">${escapeHtml(record.status_code)}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">耗时</div>
+                                    <div class="detail-value">${formatDuration(record.duration_ms)}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">重试次数</div>
+                                    <div class="detail-value">${record.retry_count > 0 ? `<span class="badge badge-retry">${escapeHtml(record.retry_count)}</span>` : '0'}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">请求大小</div>
+                                    <div class="detail-value">${formatBytes(record.request_size || 0)}</div>
+                                </div>
+                                <div class="detail-item">
+                                    <div class="detail-label">响应大小</div>
+                                    <div class="detail-value">${formatBytes(record.response_size || 0)}</div>
+                                </div>
                             </div>
                         </div>
-                    </div>
 
-                    <div class="detail-section">
-                        <h3>请求体</h3>
-                        <div class="code-block" id="requestBodyBlock"></div>
-                    </div>
-
-                    <div class="detail-section">
-                        <h3>响应体</h3>
-                        <div class="code-block" id="responseBodyBlock"></div>
+                        <div class="detail-section">
+                            <h3>密钥用量</h3>
+                            <div class="token-summary-box">
+                                <div class="token-item">
+                                    <div class="token-label">输入 Token</div>
+                                    <div class="token-value">${formatToken(record.input_tokens || 0)}</div>
+                                </div>
+                                <div class="token-divider"></div>
+                                <div class="token-item">
+                                    <div class="token-label">输出 Token</div>
+                                    <div class="token-value">${formatToken(record.output_tokens || 0)}</div>
+                                </div>
+                                <div class="token-divider"></div>
+                                <div class="token-item">
+                                    <div class="token-label">缓存读</div>
+                                    <div class="token-value">${formatToken(record.cache_read_tokens || 0)}</div>
+                                </div>
+                                <div class="token-divider"></div>
+                                <div class="token-item">
+                                    <div class="token-label">缓存写</div>
+                                    <div class="token-value">${formatToken(record.cache_write_tokens || 0)}</div>
+                                </div>
+                                <div class="token-divider"></div>
+                                <div class="token-item">
+                                    <div class="token-label">缓存命中率</div>
+                                    <div class="token-value">${formatPercent(cacheHitRate(record.input_tokens, record.cache_read_tokens, record.cache_write_tokens))}</div>
+                                </div>
+                                <div class="token-divider"></div>
+                                <div class="token-item">
+                                    <div class="token-label">总 Token</div>
+                                    <div class="token-value">${formatToken(record.total_tokens || 0)}</div>
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+                    <details class="reader-headers" id="requestHeadersBlock"></details>
+                    <div class="reader-panels">
+                        <section class="reader-panel" id="requestBodyBlock" aria-label="请求体"></section>
+                        <section class="reader-panel" id="responseBodyBlock" aria-label="响应体"></section>
                     </div>
                 `;
-
-                // 格式化并显示请求体
-                formatJsonContent('requestBodyBlock', record.request_body);
-
-                // 格式化并显示响应体
-                formatJsonContent('responseBodyBlock', record.response_body);
-
+                document.getElementById('detailRequestId').onclick = () => copyText(record.id);
+                document.getElementById('detailKey').onclick = () => showKeyDetail(record.key_id);
+                BodyReader.mountHeaders(document.getElementById('requestHeadersBlock'), record.request_headers);
+                BodyReader.mount(document.getElementById('requestBodyBlock'), record.request_body, true);
+                BodyReader.mount(document.getElementById('responseBodyBlock'), record.response_body, false);
+                modalBody.scrollTop = 0;
                 document.getElementById('detailModal').style.display = 'flex';
+                document.querySelector('#detailModal .close').focus({ preventScroll: true });
             } catch (err) {
                 alert('加载详情失败: ' + err.message);
             }
@@ -735,6 +743,13 @@
             lines.push(`请求大小:  ${formatBytes(r.request_size || 0)}`);
             lines.push(`响应大小:  ${formatBytes(r.response_size || 0)}`);
             lines.push('');
+            const { client, rows } = BodyReader.requestInfo(r.request_headers);
+            if (rows.length) {
+                lines.push('[请求头]', sub);
+                if (client) lines.push('客户端: ' + client);
+                for (const row of rows) lines.push(row.join(': '));
+                lines.push('');
+            }
             lines.push('[Token 使用]');
             lines.push(sub);
             lines.push(`输入 Token:  ${r.input_tokens || 0}`);
@@ -773,23 +788,6 @@
             }
         }
 
-        function formatJsonContent(elementId, content) {
-            const element = document.getElementById(elementId);
-            if (!content || content === '无') {
-                element.textContent = '无';
-                return;
-            }
-
-            try {
-                // 尝试解析为JSON
-                const parsed = JSON.parse(content);
-                element.innerHTML = syntaxHighlight(JSON.stringify(parsed, null, 2));
-            } catch (e) {
-                // 如果不是有效的JSON，直接显示原文
-                element.textContent = content;
-            }
-        }
-
         function syntaxHighlight(json) {
             json = json.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
             return json.replace(/("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g, function (match) {
@@ -811,7 +809,13 @@
 
         function closeModal() {
             document.getElementById('detailModal').style.display = 'none';
+            document.getElementById('modalBody').replaceChildren();
+            currentDetailRecord = null;
         }
+
+        document.addEventListener('keydown', event => {
+            if (event.key === 'Escape' && document.getElementById('detailModal').style.display === 'flex') closeModal();
+        });
 
         function escapeHtml(text) {
             const div = document.createElement('div');

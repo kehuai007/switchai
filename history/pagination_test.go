@@ -68,3 +68,47 @@ func TestConcurrentRecordAndRedaction(t *testing.T) {
 		t.Fatal("old row not redacted")
 	}
 }
+
+func TestClientHeadersOnlyOnRequests(t *testing.T) {
+	resetForTest(t)
+	if err := Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer Shutdown()
+	headers := map[string][]string{
+		"User-Agent":            {"codex_cli_rs/0.75.0"},
+		"Originator":            {"codex_cli_rs"},
+		"Version":               {"0.75.0-alpha.2"},
+		"X-Claude-Code-Version": {"2.1.9"},
+		"X-Codex-Version":       {"unsafe"},
+		"X-Client-Name":         {"unsafe/path"},
+		"Cookie":                {"unsafe"},
+		"Authorization":         {"unsafe"},
+		"X-API-Key":             {"unsafe"},
+		"X-Session-ID":          {"unsafe"},
+	}
+	AddRecord(RequestRecord{ID: "client", Timestamp: time.Now(), RequestHeaders: headers, ResponseHeaders: headers})
+	var request, response string
+	if err := db.QueryRow("SELECT request_headers,response_headers FROM history WHERE id='client'").Scan(&request, &response); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(request+response, "unsafe") || strings.Contains(response, "Originator") || strings.Contains(response, "Version") {
+		t.Fatal("unexpected header was stored")
+	}
+	rec := GetRecord("client")
+	if rec == nil {
+		t.Fatal("missing record")
+	}
+	for _, key := range []string{"User-Agent", "Originator", "Version", "X-Claude-Code-Version"} {
+		if !strings.Contains(request, key) || !strings.Contains(fmt.Sprint(rec.RequestHeaders), key) {
+			t.Errorf("missing %s", key)
+		}
+	}
+	if _, err := db.Exec(`UPDATE history SET request_headers='{"X-Codex-Version":["unsafe"],"Version":"1.2.3","Cookie":"unsafe","Originator":"codex_cli_rs"}' WHERE id='client'`); err != nil {
+		t.Fatal(err)
+	}
+	legacy := fmt.Sprint(GetRecord("client").RequestHeaders)
+	if strings.Contains(legacy, "unsafe") || !strings.Contains(legacy, "codex_cli_rs") {
+		t.Fatal("unexpected legacy headers")
+	}
+}

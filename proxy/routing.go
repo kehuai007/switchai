@@ -243,7 +243,7 @@ func retryDelay(ctx context.Context, attempt int) error {
 
 var upstreamClient = func() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.ResponseHeaderTimeout = 3 * time.Minute
+	tr.ResponseHeaderTimeout = 30 * time.Minute
 	return &http.Client{Transport: tr}
 }()
 
