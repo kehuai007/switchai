@@ -153,7 +153,7 @@ func TestQueryTokenHistory_FindsStatsWriteAtProductionScale(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = testDB.Close() })
 
-	if _, err := testDB.Exec(fullStatsSchemaSQL); err != nil {
+	if _, err := testDB.Exec(fullStatsSchemaSQL + clientSchema); err != nil {
 		t.Fatalf("init schema: %v", err)
 	}
 

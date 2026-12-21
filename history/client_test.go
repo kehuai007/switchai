@@ -33,6 +33,10 @@ func TestIdentifyClient(t *testing.T) {
 	} {
 		h := map[string]any{"UsEr-AgEnT": []any{tc.userAgent}, "Originator": tc.originator, "Version": tc.version, "Anthropic-Version": "2023-06-01", "X-Stainless-Package-Version": "0.60.0"}
 		c, v := identifyClient(h)
+		live := http.Header{"User-Agent": {tc.userAgent}, "Originator": {tc.originator}, "Version": {tc.version}}
+		if name, version := IdentifyClient(live); name != c || version != v {
+			t.Errorf("live client %q %q differs from log %q %q", name, version, c, v)
+		}
 		if c != tc.client || v != tc.wantVersion {
 			t.Errorf("%q/%q: got (%q, %q), want (%q, %q)", tc.userAgent, tc.originator, c, v, tc.client, tc.wantVersion)
 		}

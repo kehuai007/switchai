@@ -639,6 +639,7 @@ func proxyHandler(c *gin.Context) {
 		return
 	}
 	defer reservation.Release()
+	reservation.SetClient(history.IdentifyClient(c.Request.Header))
 
 	path := c.Request.URL.Path
 	switch path {

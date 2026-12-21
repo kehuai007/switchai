@@ -81,7 +81,7 @@ func ResetStats() error {
 	return resetInTransaction(func(tx *sql.Tx) error {
 		_, err := tx.Exec(`DELETE FROM usage_records;DELETE FROM usage_hourly;DELETE FROM provider_stats;
  DELETE FROM key_stats;DELETE FROM key_daily_stats;DELETE FROM model_stats;
- DELETE FROM model_hourly_stats;DELETE FROM provider_token_history;`)
+ DELETE FROM model_hourly_stats;DELETE FROM client_daily_stats;DELETE FROM provider_token_history;`)
 		return err
 	})
 }
@@ -117,7 +117,7 @@ func ResetProviderStats(providerID string) error {
 				return err
 			}
 		}
-		for _, table := range []string{"usage_records", "usage_hourly", "provider_stats", "provider_token_history"} {
+		for _, table := range []string{"usage_records", "usage_hourly", "client_daily_stats", "provider_stats", "provider_token_history"} {
 			if _, err := tx.Exec("DELETE FROM "+table+" WHERE provider_id=?", providerID); err != nil {
 				return err
 			}
@@ -136,9 +136,15 @@ var admissions = struct {
 var ErrUsageUnavailable = errors.New("无法核对请求额度")
 
 type KeyReservation struct {
-	id       string
-	limited  bool
-	released bool
+	client, clientVersion string
+	id                    string
+	limited               bool
+	released              bool
+}
+
+// SetClient binds the original caller to a reservation, including on fallback.
+func (r *KeyReservation) SetClient(name, version string) {
+	r.client, r.clientVersion = name, version
 }
 
 func ReserveKeyRequest(id string, daily, total int) (*KeyReservation, error) {
@@ -199,5 +205,5 @@ func (r *KeyReservation) RecordUsage(providerID, providerName, model, userModel,
 		}
 		defer r.releaseLocked()
 	}
-	RecordUsage(providerID, providerName, model, userModel, group, reqType, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, duration, timeToFirst, r.id, clientIP)
+	r.recordUsage(providerID, providerName, model, userModel, group, reqType, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, duration, timeToFirst, clientIP)
 }

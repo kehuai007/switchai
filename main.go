@@ -123,6 +123,8 @@ func startServer(port string) {
 	// 初始化历史记录
 	if err := history.Init(); err != nil {
 		logger.Error("Failed to initialize history: %v", err)
+	} else if err := stats.BackfillClientUsage(); err != nil {
+		logger.Error("Failed to backfill client usage: %v", err)
 	}
 
 	// 创建 Gin 路由（不使用 Default，手动添加中间件）

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -50,6 +51,19 @@ func commonClient(agent string) (string, string) {
 	return "", ""
 }
 
+// IdentifyClient applies the same product and version filters to a live
+// request as to stored JSON. Ignore ambiguous multi-valued version headers.
+func IdentifyClient(headers http.Header) (name, version string) {
+	h := make(map[string]string)
+	for key, values := range headers {
+		key = strings.ToLower(key)
+		if (key == "user-agent" && len(values) > 0) || (len(values) == 1 && clientHeaderAllowed(key, values[0])) {
+			h[key] = values[0]
+		}
+	}
+	return identifyProduct(h)
+}
+
 func identifyClient(headers any) (name, version string) {
 	raw, _ := headers.(map[string]any)
 	h := make(map[string]string, len(raw))
@@ -65,6 +79,10 @@ func identifyClient(headers any) (name, version string) {
 			h[key] = value
 		}
 	}
+	return identifyProduct(h)
+}
+
+func identifyProduct(h map[string]string) (name, version string) {
 	var product string
 	for _, key := range []string{"user-agent", "originator", "x-client-name"} {
 		if m := agentProduct.FindStringSubmatch(h[key]); m != nil {

@@ -34,6 +34,52 @@
             .stat-card .value { font-size: 24px; }
             #modelChart { height: 320px; }
         }
+        .client-toolbar, .client-switch, .client-name { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+        .client-switch { gap: 2px; padding: 3px; background: var(--canvas); border-radius: 10px; }
+        .client-switch button { background: none; padding: 6px 12px; font-size: 13px; color: var(--muted); min-height: 34px; }
+        .client-switch button[aria-pressed=true] { color: var(--accent-ink); background: white; box-shadow: 0 1px 4px #162c3b22; }
+        .client-toolbar select { background: white; border: 1px solid var(--line); border-radius: 9px; height: 40px; font-size: 13px; padding: 0 8px; }
+        #clientUsage [hidden] { display: none; }
+        #clientUsage .section-head { margin-bottom: 12px; }
+        #clientSummary { font-size: 12px; color: var(--muted); margin-top: 3px; font-variant-numeric: tabular-nums; }
+        #clientLegacy { font-size: 12px; color: var(--muted); background: var(--soft); padding: 10px 12px; border-radius: 8px; margin-top: 12px; }
+        .client-table th { color: var(--muted); font-weight: 550; }
+        .client-table th.num { text-align: right; }
+        .client-table .client-name { gap: 5px 9px; color: var(--ink); font-weight: 600; }
+        .client-name > * { min-width: 0; overflow-wrap: anywhere; }
+        .client-name .version { font: 12px/1.5 ui-monospace, Consolas, monospace; border-radius: 5px; padding: 2px 6px; background: #eef3f7; color: #37546a; }
+        .client-name .unknown { font-size: 12px; font-weight: 400; color: var(--muted); }
+        .client-name button { font-size: 12px; min-height: 28px; padding: 4px 8px; background: var(--accent-bg); color: var(--accent-ink); }
+        .client-name button:hover { background: #d0eee7; }
+        .client-table .important { font-weight: 650; color: var(--accent-ink); }
+        #clientTbody td[colspan] { text-align: center; font-size: 14px; color: var(--muted); padding: 18px 0; }
+        #clientMore { display: block; margin: 10px auto 0; background: var(--soft); color: var(--accent-ink); font-size: 13px; }
+        @media (min-width: 881px) {
+            .client-table.model-table { table-layout: auto; }
+            .client-table.model-table th:first-child { width: 22%; }
+            .client-table th:nth-child(4) { width: 16%; }
+            .client-table td, .client-table th { padding: 10px clamp(5px, .75vw, 12px); }
+            .client-table td.num { white-space: nowrap; }
+            .client-table tr:hover td { background: var(--soft); }
+            .client-table td:first-child { max-width: 230px; }
+        }
+        @media (max-width: 880px) {
+            #clientUsage .client-table tr { gap: 8px 12px; }
+            #clientUsage .client-table td:nth-child(4) { grid-column: 1/-1; display: flex; align-items: center; gap: 12px; }
+            #clientUsage .client-table td:nth-child(4)::before { margin-bottom: 0; }
+            .client-table .share-wrap { flex: 1; }
+            #clientUsage .client-table .important { color: var(--accent-ink); }
+            #clientUsage .client-table td:nth-child(n+5) { font-size: 13px; color: #395368; }
+            #clientUsage .client-table td:is(:nth-child(2), :nth-child(3)) { font-size: 16px; font-weight: 650; }
+            .client-name button { min-height: 34px; }
+        }
+        @media (max-width: 720px) {
+            .client-toolbar { width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; }
+            .client-switch { flex-wrap: nowrap; }
+            #clientUsage .client-switch button { font-size: 13px; min-height: 36px; padding-inline: clamp(5px, 2vw, 12px); }
+            #clientFilter { grid-area: 2/1/3/3; }
+            .client-toolbar select { padding: 0 5px; height: 42px; font-size: 13px; }
+        }
     </style>
     <link rel="stylesheet" href="/static/app.css">
     <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
@@ -84,6 +130,43 @@
         </div>
     </div>
 
+    <section id="clientUsage" class="card" aria-labelledby="clientHeading">
+        <div class="section-head">
+            <div>
+                <h2 id="clientHeading">客户端用量</h2>
+                <div id="clientSummary" aria-live="polite"></div>
+            </div>
+            <div class="client-toolbar">
+                <div class="client-switch" role="group" aria-label="统计维度">
+                    <button type="button" data-group="client" aria-pressed="true">按客户端</button>
+                    <button type="button" data-group="version" aria-pressed="false">按版本号</button>
+                </div>
+                <select id="clientFilter" aria-label="筛选客户端" hidden></select>
+                <select id="clientSort" aria-label="用量排序">
+                    <option value="total_tokens">Token 降序</option>
+                    <option value="request_count">请求数降序</option>
+                </select>
+            </div>
+        </div>
+        <table class="model-table client-table" aria-label="客户端用量明细">
+            <thead>
+                <tr>
+                    <th>客户端与版本</th>
+                    <th class="num">请求次数</th>
+                    <th class="num">总 Token</th>
+                    <th id="clientShare">Token 占比</th>
+                    <th class="num">输入</th>
+                    <th class="num">输出</th>
+                    <th class="num">缓存读</th>
+                    <th class="num">缓存写</th>
+                </tr>
+            </thead>
+            <tbody id="clientTbody"><tr><td colspan="8">加载中…</td></tr></tbody>
+        </table>
+        <button type="button" id="clientMore" hidden></button>
+        <p id="clientLegacy" hidden></p>
+    </section>
+
     <div class="card">
         <div class="section-head">
             <h2>模型用量趋势</h2>
@@ -116,8 +199,8 @@
 
     <div class="card">
         <div class="foot-note">
-            统计说明：模型维度自本次升级起精确累计（保留 120 天）；升级前的历史仅能从最近 7 天、最多 1000 条请求明细回填，更早的模型明细无法还原。
-            时间按服务器本地时区划分（当前 UTC+8）。
+            用量按服务器本地时间统计，模型和客户端汇总保留 120 天。总 Token 包含输入、输出、缓存读和缓存写。
+            客户端与版本取自网关收到的请求头，代理可能改写或省略这些信息。升级前仅回填能与用量记录一一对应的请求。
         </div>
     </div>
 </div>
@@ -127,7 +210,7 @@
     const PALETTE = ['#5B8FF9', '#F6903D', '#5AD8A6', '#F6699D', '#7B61FF', '#4ECDC4', '#FFB020', '#8D6E63',
                      '#6DC8EC', '#E8684A', '#9270CA', '#269A99', '#FF9D4D', '#5D7092', '#BDD2FD'];
 
-    const state = { range: '7d', chart: null, data: null };
+    const state = { range: '7d', chart: null, data: null, group: 'client', limit: 10, loadId: 0 };
 
     function fmt(n) {
         n = Number(n) || 0;
@@ -178,6 +261,93 @@
             ? '按小时统计 · UTC+8'
             : '按天统计 · UTC+8';
     }
+
+    const clientBody = document.getElementById('clientTbody');
+    const clientFilter = document.getElementById('clientFilter');
+    const clientSort = document.getElementById('clientSort');
+    const clientMore = document.getElementById('clientMore');
+    const clientSummary = document.getElementById('clientSummary');
+    const clientLegacy = document.getElementById('clientLegacy');
+    const groupButtons = document.querySelectorAll('[data-group]');
+    const clientName = c => c.client || '未识别客户端';
+
+    function clientLabel(row) {
+        const name = escapeHtml(clientName(row));
+        const versions = row.versions;
+        let badge = '';
+        if (versions && versions.length > 1) {
+            const count = versions.filter(v => v.client_version).length;
+            const label = count === versions.length ? count + ' 个版本' : '查看版本';
+            badge = `<button type="button" data-show-client="${name}" aria-label="查看 ${name} 的版本">${label} ›</button>`;
+        } else if (row.client) {
+            const version = versions ? versions[0]?.client_version : row.client_version;
+            badge = version ? `<span class="version">${escapeHtml(version)}</span>` : '<span class="unknown">未提供版本</span>';
+        }
+        return `<div class="client-name"><span>${name}</span>${badge}</div>`;
+    }
+
+    function renderClients() {
+        const data = state.data;
+        if (!data) return;
+        const versions = state.group === 'version';
+        const metric = clientSort.value;
+        const clients = data.clients || [];
+        const selected = versions ? clientFilter.value : '';
+        const groups = clients.filter(c => !selected || clientName(c) === selected);
+        const rows = versions
+            ? groups.flatMap(c => c.versions.map(v => ({ ...v, client: c.client })))
+            : groups;
+        rows.sort((a, b) => b[metric] - a[metric] || b.total_tokens - a.total_tokens || b.request_count - a.request_count);
+        const sum = key => rows.reduce((n, row) => n + row[key], 0);
+        const total = sum(metric);
+        const shareLabel = metric === 'request_count' ? '请求占比' : 'Token 占比';
+        document.getElementById('clientShare').textContent = shareLabel;
+        clientSummary.textContent = `表内共 ${fmtFull(sum('request_count'))} 次请求 · ${fmtFull(sum('total_tokens'))} Token`;
+        const older = data.unattributed;
+        clientLegacy.hidden = !older || older.request_count <= 0;
+        if (!clientLegacy.hidden) {
+            clientLegacy.textContent = `所选时段另有 ${fmtFull(older.request_count)} 次历史请求（${fmtFull(older.total_tokens)} Token）无法关联客户端，已计入顶部总量。占比按表内用量计算。`;
+        }
+        clientBody.innerHTML = rows.slice(0, state.limit).map(row => {
+            const share = total ? row[metric] / total : 0;
+            const shareText = share > 0 && share < 0.001 ? '&lt;0.1%' : pct(share);
+            const cell = (key, label) => `<td data-label="${label}" class="num${metric === key ? ' important' : ''}">${fmtFull(row[key])}</td>`;
+            return `<tr>
+                <td>${clientLabel(row)}</td>
+                ${cell('request_count', '请求次数')}
+                ${cell('total_tokens', '总 Token')}
+                <td data-label="${shareLabel}"><div class="share-wrap">
+                    <div class="share-bar"><div class="share-fill" style="width:${pct(share)}"></div></div>
+                    <span class="share-text">${shareText}</span>
+                </div></td>
+                ${cell('input_tokens', '输入')}${cell('output_tokens', '输出')}
+                ${cell('cache_read_tokens', '缓存读')}${cell('cache_write_tokens', '缓存写')}
+            </tr>`;
+        }).join('') || '<tr><td colspan="8">所选时段暂无客户端明细</td></tr>';
+        clientMore.hidden = rows.length <= state.limit;
+        if (!clientMore.hidden) clientMore.textContent = `显示更多（剩余 ${rows.length - state.limit} 条）`;
+    }
+
+    function changeGroup(group, filter = '') {
+        state.group = group;
+        state.limit = 10;
+        groupButtons.forEach(btn => btn.setAttribute('aria-pressed', String(btn.dataset.group === group)));
+        clientFilter.hidden = group !== 'version';
+        clientFilter.value = filter;
+        renderClients();
+    }
+
+    groupButtons.forEach(btn => btn.addEventListener('click', () => changeGroup(btn.dataset.group)));
+    clientBody.addEventListener('click', event => {
+        const btn = event.target.closest('[data-show-client]');
+        if (btn) {
+            changeGroup('version', btn.dataset.showClient);
+            clientFilter.focus();
+        }
+    });
+    clientMore.addEventListener('click', () => { state.limit += 20; renderClients(); });
+    clientFilter.addEventListener('change', () => { state.limit = 10; renderClients(); });
+    clientSort.addEventListener('change', renderClients);
 
     function renderChart(data) {
         const el = document.getElementById('modelChart');
@@ -271,6 +441,7 @@
 
     async function load() {
         const range = state.range;
+        const loadId = ++state.loadId;
         try {
             const res = await fetch('/api/stats/models?range=' + encodeURIComponent(range));
             if (!res.ok) {
@@ -278,12 +449,28 @@
                 throw new Error(err.error || ('HTTP ' + res.status));
             }
             const data = await res.json();
+            if (state.loadId !== loadId) return;
             state.data = data;
+            const names = (data.clients || []).map(clientName);
+            const selected = clientFilter.value;
+            clientFilter.replaceChildren(new Option('全部客户端', ''), ...names.map(name => new Option(name, name)));
+            changeGroup(state.group, names.includes(selected) ? selected : '');
             renderCards(data);
             renderChart(data);
             renderTable(data);
         } catch (e) {
-            console.error('load model stats failed:', e);
+            if (state.loadId !== loadId) return;
+            console.error('load usage stats failed:', e);
+            state.data = null;
+            clientSummary.textContent = '';
+            clientLegacy.hidden = clientMore.hidden = true;
+            clientFilter.replaceChildren(new Option('全部客户端', ''));
+            clientBody.innerHTML = '<tr><td colspan="8">用量加载失败，请重试</td></tr>';
+            document.querySelectorAll('.stat-card .value, #cardTotalSub, #cardAvgSub, #cardActiveSub').forEach(el => {
+                el.textContent = '—';
+                el.removeAttribute('title');
+            });
+            if (state.chart) state.chart.clear();
             document.getElementById('modelTbody').innerHTML =
                 '<tr><td colspan="5" style="text-align:center;color:#c53030;padding:30px;">加载失败：' + escapeHtml(e.message) + '</td></tr>';
         }

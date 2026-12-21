@@ -128,6 +128,12 @@ var (
 	pingInterval = 30 * time.Second
 )
 
+// Model and client aggregates retain the same 120 days of local calendar dates.
+func usageCutoff() time.Time {
+	now := time.Now()
+	return time.Date(now.Year(), now.Month(), now.Day()-120, 0, 0, 0, 0, now.Location())
+}
+
 func Init() {
 	dataDir := appdata.GetDataDir()
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
@@ -156,10 +162,14 @@ func Init() {
 		logger.Error("Failed to cleanup old provider_token_history: %v", err)
 	}
 
-	// 模型统计保留 120 天（足够覆盖近 30 天页面，同时控制表体积）
-	modelCutoff := time.Now().AddDate(0, 0, -120).Format("2006-01-02")
-	if _, err := db.Exec(`DELETE FROM model_hourly_stats WHERE date < ?`, modelCutoff); err != nil {
+	// 模型与客户端统计共用同一保留期。
+	reportCutoff := usageCutoff().Format(time.DateOnly)
+	if _, err := db.Exec(`DELETE FROM model_hourly_stats WHERE date < ?`, reportCutoff); err != nil {
 		logger.Error("Failed to cleanup old model_hourly_stats: %v", err)
+	}
+
+	if _, err := db.Exec(`DELETE FROM client_daily_stats WHERE date < ?`, reportCutoff); err != nil {
+		logger.Error("Failed to cleanup old client_daily_stats: %v", err)
 	}
 
 	// 首次升级：从最近的 usage_records 回填模型统计（最多 1000 条/7 天）。
@@ -281,7 +291,7 @@ func initDB() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_mhs_date ON model_hourly_stats(date);
 	`
-	_, err := db.Exec(schema)
+	_, err := db.Exec(schema + clientSchema)
 	if err != nil {
 		return err
 	}
@@ -599,6 +609,11 @@ func maskKeyID(keyID string) string {
 }
 
 func RecordUsage(providerID, providerName, model, userModel, group, reqType string, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int, duration, timeToFirst int64, keyID, clientIP string) {
+	(&KeyReservation{id: keyID}).RecordUsage(providerID, providerName, model, userModel, group, reqType, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, duration, timeToFirst, clientIP)
+}
+
+func (r *KeyReservation) recordUsage(providerID, providerName, model, userModel, group, reqType string, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int, duration, timeToFirst int64, clientIP string) {
+	keyID := r.id
 	if db == nil {
 		return
 	}
@@ -769,6 +784,11 @@ func RecordUsage(providerID, providerName, model, userModel, group, reqType stri
 		modelName, dateKey, hourKey, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens)
 	if err != nil {
 		logger.Error("Failed to upsert model hourly stats: %v", err)
+		return
+	}
+
+	if _, err = tx.Exec(addClientUsage, dateKey, providerID, r.client, r.clientVersion, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens); err != nil {
+		logger.Error("Failed to upsert client usage: %v", err)
 		return
 	}
 
@@ -1159,11 +1179,13 @@ type ModelUsageSummary struct {
 
 // ModelUsageReport 是 /api/stats/models 的完整响应。
 type ModelUsageReport struct {
-	Range      string             `json:"range"`
-	Summary    ModelUsageSummary  `json:"summary"`
-	Models     []ModelUsage       `json:"models"`
-	Buckets    []ModelUsageBucket `json:"buckets"`
-	ModelOrder []string           `json:"model_order"`
+	Clients      []ClientUsage      `json:"clients"`
+	Unattributed UsageTotals        `json:"unattributed"`
+	Range        string             `json:"range"`
+	Summary      ModelUsageSummary  `json:"summary"`
+	Models       []ModelUsage       `json:"models"`
+	Buckets      []ModelUsageBucket `json:"buckets"`
+	ModelOrder   []string           `json:"model_order"`
 }
 
 // GetModelUsageReport 返回按上游模型名聚合的用量报告。
@@ -1192,12 +1214,15 @@ func GetModelUsageReport(rangeKey string) (*ModelUsageReport, error) {
 	startDate := start.Format("2006-01-02")
 	endDate := today.Format("2006-01-02")
 
-	var (
-		rows *sql.Rows
-		err  error
-	)
+	// Both dimensions must see the same requests, even while the gateway is busy.
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var rows *sql.Rows
 	if hourly {
-		rows, err = db.Query(`
+		rows, err = tx.Query(`
 			SELECT date, hour, model,
 				COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
 				COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
@@ -1206,7 +1231,7 @@ func GetModelUsageReport(rangeKey string) (*ModelUsageReport, error) {
 			WHERE date = ?
 			GROUP BY date, hour, model`, endDate)
 	} else {
-		rows, err = db.Query(`
+		rows, err = tx.Query(`
 			SELECT date, 0 AS hour, model,
 				COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
 				COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
@@ -1286,6 +1311,17 @@ func GetModelUsageReport(rangeKey string) (*ModelUsageReport, error) {
 		return nil, err
 	}
 
+	clients, unattributed, err := clientUsage(tx, startDate, endDate, UsageTotals{
+		RequestCount: totalRequests, TotalTokens: totalTokens, InputTokens: totalInput, OutputTokens: totalOutput,
+		CacheReadTokens: totalCacheRead, CacheWriteTokens: totalCacheWrite,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
 	models := make([]ModelUsage, 0, len(byModel))
 	for name, agg := range byModel {
 		mu := ModelUsage{
@@ -1346,7 +1382,9 @@ func GetModelUsageReport(rangeKey string) (*ModelUsageReport, error) {
 	}
 
 	report := &ModelUsageReport{
-		Range: rangeKey,
+		Clients:      clients,
+		Unattributed: unattributed,
+		Range:        rangeKey,
 		Summary: ModelUsageSummary{
 			TotalTokens:  totalTokens,
 			AvgTokens:    float64(totalTokens) / float64(days),
