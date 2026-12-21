@@ -261,7 +261,7 @@ const BodyReader = (() => {
         return label + (version ? ' ' + version.replace(/^v/i, '') : '');
     }
 
-    function requestInfo(headers) {
+    function requestInfo(headers, record) {
         const safe = Object.create(null);
         const rows = [];
         for (const [name, values] of Object.entries(headers || {})) {
@@ -276,7 +276,10 @@ const BodyReader = (() => {
             rows.push([name, value]);
         }
         rows.sort(([a], [b]) => Number(b.toLowerCase() === 'user-agent') - Number(a.toLowerCase() === 'user-agent') || a.localeCompare(b));
-        return { rows, client: clientLabel(safe) };
+        // Prefer the server's list identity. Older gateways only returned headers.
+        const client = record?.client == null ? clientLabel(safe)
+            : [record.client, record.client_version].filter(Boolean).join(' ');
+        return { rows, client };
     }
 
     // All payload strings go into text nodes, never Markdown HTML or external URLs.
@@ -550,8 +553,8 @@ const BodyReader = (() => {
         return view;
     }
 
-    function mountHeaders(section, headers) {
-        const { client, rows } = requestInfo(headers);
+    function mountHeaders(section, headers, record) {
+        const { client, rows } = requestInfo(headers, record);
         const summary = node('summary');
         const label = node('strong', '', '请求头');
         const agent = rows.find(([key]) => key.toLowerCase() === 'user-agent')?.[1];

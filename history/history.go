@@ -24,6 +24,8 @@ type RequestRecord struct {
 	Method           string      `json:"method"`
 	Path             string      `json:"path"`
 	ClientIP         string      `json:"client_ip"`
+	Client           string      `json:"client"`
+	ClientVersion    string      `json:"client_version"`
 	KeyID            string      `json:"key_id"`
 	Provider         string      `json:"provider"`
 	Model            string      `json:"model"`
@@ -42,21 +44,37 @@ type RequestRecord struct {
 	CacheWriteTokens int         `json:"cache_write_tokens"`
 	TotalTokens      int         `json:"total_tokens"`
 	RetryCount       int         `json:"retry_count"`
+	expired          *expiredRecord
+}
+
+// Only the fields needed to remove a matching row and update live filter options.
+type expiredRecord struct {
+	ID            string `json:"id"`
+	Client        string `json:"client"`
+	ClientVersion string `json:"client_version"`
+	ClientIP      string `json:"client_ip"`
+	KeyID         string `json:"key_id"`
+	Provider      string `json:"provider"`
+	UserModel     string `json:"user_model"`
+	Model         string `json:"model"`
+	LastVersion   bool   `json:"last_version"`
 }
 
 // RecordFilters 是请求记录的筛选条件；空值表示不限制。
 type RecordFilters struct {
-	RequestID string
-	UserModel string
-	Model     string
-	Provider  string
-	KeyID     string
-	ClientIP  string
+	RequestID     string
+	UserModel     string
+	Model         string
+	Provider      string
+	KeyID         string
+	ClientIP      string
+	Client        string
+	ClientVersion string
 }
 
 func (f RecordFilters) empty() bool {
 	return f.RequestID == "" && f.UserModel == "" && f.Model == "" &&
-		f.Provider == "" && f.KeyID == "" && f.ClientIP == ""
+		f.Provider == "" && f.KeyID == "" && f.ClientIP == "" && f.Client == "" && f.ClientVersion == ""
 }
 
 func (f RecordFilters) whereClause() (string, []interface{}) {
@@ -78,6 +96,16 @@ func (f RecordFilters) whereClause() (string, []interface{}) {
 	add("provider", f.Provider)
 	add("key_id", f.KeyID)
 	add("client_ip", f.ClientIP)
+	// Empty query values disable a filter. The sentinel selects missing metadata.
+	clientFilter := func(column, value string) {
+		if value == "__unknown__" {
+			conds = append(conds, "COALESCE("+column+", '') = ''")
+			return
+		}
+		add(column, value)
+	}
+	clientFilter("client", f.Client)
+	clientFilter("client_version", f.ClientVersion)
 	if len(conds) == 0 {
 		return "", nil
 	}
@@ -86,11 +114,14 @@ func (f RecordFilters) whereClause() (string, []interface{}) {
 
 // FilterOptions 是历史记录页下拉筛选的可选值。
 type FilterOptions struct {
-	UserModels []string `json:"user_models"`
-	Models     []string `json:"models"`
-	Providers  []string `json:"providers"`
-	KeyIDs     []string `json:"key_ids"`
-	ClientIPs  []string `json:"client_ips"`
+	UserModels       []string            `json:"user_models"`
+	Models           []string            `json:"models"`
+	Providers        []string            `json:"providers"`
+	KeyIDs           []string            `json:"key_ids"`
+	ClientIPs        []string            `json:"client_ips"`
+	Clients          []string            `json:"clients"`
+	ClientVersions   []string            `json:"client_versions"`
+	VersionsByClient map[string][]string `json:"versions_by_client"`
 }
 
 var (
@@ -181,7 +212,7 @@ func initDB() error {
 		PRIMARY KEY (kind, value)
 	);
 	`
-	_, err := db.Exec(schema)
+	_, err := db.Exec(schema + clientSchema)
 	if err != nil {
 		return err
 	}
@@ -192,7 +223,7 @@ func initDB() error {
 	db.Exec("ALTER TABLE history ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0")
 	db.Exec("ALTER TABLE history ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0")
 
-	return nil
+	return backfillClients()
 }
 
 func filterPairs(record RequestRecord) [][2]string {
@@ -248,13 +279,15 @@ func GetFilterOptions() FilterOptions {
 		return values
 	}
 
-	return FilterOptions{
+	opts := FilterOptions{
 		UserModels: load("user_model"),
 		Models:     load("model"),
 		Providers:  load("provider"),
 		KeyIDs:     load("key_id"),
 		ClientIPs:  load("client_ip"),
 	}
+	populateClientOptions(&opts)
+	return opts
 }
 
 func Shutdown() {
@@ -317,10 +350,13 @@ func (h *History) handleBroadcast() {
 func buildBroadcastMessage(record RequestRecord) gin.H {
 	return gin.H{
 		"id":                 record.ID,
+		"expired":            record.expired,
 		"timestamp":          record.Timestamp,
 		"method":             record.Method,
 		"path":               record.Path,
 		"client_ip":          record.ClientIP,
+		"client":             record.Client,
+		"client_version":     record.ClientVersion,
 		"key_id":             record.KeyID,
 		"provider":           record.Provider,
 		"model":              record.Model,
@@ -390,6 +426,7 @@ func AddRecord(record RequestRecord) {
 		return
 	}
 	record.RequestHeaders = safeHeaders(record.RequestHeaders, true)
+	record.Client, record.ClientVersion = identifyClient(record.RequestHeaders)
 	record.ResponseHeaders = safeHeaders(record.ResponseHeaders, false)
 	if len(record.RequestBody) > MaxStoredBody {
 		record.RequestBody = OmittedBody
@@ -397,14 +434,14 @@ func AddRecord(record RequestRecord) {
 	if len(record.ResponseBody) > MaxStoredBody {
 		record.ResponseBody = OmittedBody
 	}
-	if err := persist(record); err != nil {
+	if err := persist(&record); err != nil {
 		logger.Error("history write request_id=%s: %v", record.ID, err)
 		return
 	}
 	clientsMu.RLock()
 	active := len(clients) > 0
 	clientsMu.RUnlock()
-	if !active {
+	if !active || (record.expired != nil && record.expired.ID == record.ID) {
 		return
 	}
 	record.RequestBody, record.ResponseBody = "", ""
@@ -416,7 +453,7 @@ func AddRecord(record RequestRecord) {
 	}
 }
 
-func persist(record RequestRecord) error {
+func persist(record *RequestRecord) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -447,7 +484,10 @@ func persist(record RequestRecord) error {
 	if err != nil {
 		return err
 	}
-	for _, pair := range filterPairs(record) {
+	if _, err = tx.Exec(insertClient, record.ID, record.Client, record.ClientVersion); err != nil {
+		return err
+	}
+	for _, pair := range filterPairs(*record) {
 		if pair[1] == "" {
 			continue
 		}
@@ -455,8 +495,26 @@ func persist(record RequestRecord) error {
 			return err
 		}
 	}
-	if _, err = tx.Exec("DELETE FROM history WHERE rowid IN (SELECT rowid FROM history ORDER BY timestamp DESC, rowid DESC LIMIT -1 OFFSET 1000)"); err != nil {
+	// Find the one row displaced by this insert using the timestamp index.
+	// Push its filter fields along with the new record so filtered totals stay
+	// correct without polling the history endpoint on every message.
+	var old expiredRecord
+	err = tx.QueryRow(`SELECT id, COALESCE(client,''), COALESCE(client_version,''), COALESCE(client_ip,''),
+          COALESCE(key_id,''), COALESCE(provider,''), COALESCE(user_model,''), COALESCE(model,'')`+
+		historyWithClients+` WHERE history.rowid=(SELECT rowid FROM history
+          ORDER BY timestamp DESC, rowid DESC LIMIT 1 OFFSET 1000)`).Scan(
+		&old.ID, &old.Client, &old.ClientVersion, &old.ClientIP, &old.KeyID, &old.Provider, &old.UserModel, &old.Model)
+	if err != nil && err != sql.ErrNoRows {
 		return err
+	}
+	if err == nil {
+		if _, err = tx.Exec("DELETE FROM history WHERE rowid IN (SELECT rowid FROM history ORDER BY timestamp DESC, rowid DESC LIMIT -1 OFFSET 1000)"); err != nil {
+			return err
+		}
+		if err = tx.QueryRow(`SELECT NOT EXISTS(SELECT 1 FROM history_clients WHERE client=? AND client_version=?)`, old.Client, old.ClientVersion).Scan(&old.LastVersion); err != nil {
+			return err
+		}
+		record.expired = &old
 	}
 	return tx.Commit()
 }
@@ -468,6 +526,8 @@ type RecordSummary struct {
 	Method           string    `json:"method"`
 	Path             string    `json:"path"`
 	ClientIP         string    `json:"client_ip"`
+	Client           string    `json:"client"`
+	ClientVersion    string    `json:"client_version"`
 	KeyID            string    `json:"key_id"`
 	Provider         string    `json:"provider"`
 	Model            string    `json:"model"`
@@ -556,6 +616,7 @@ func GetRecords(page, pageSize int) ([]RequestRecord, int) {
 		if reqHeaders.Valid {
 			json.Unmarshal([]byte(reqHeaders.String), &r.RequestHeaders)
 			r.RequestHeaders = safeHeaders(r.RequestHeaders, true)
+			r.Client, r.ClientVersion = identifyClient(r.RequestHeaders)
 		}
 		if respHeaders.Valid {
 			json.Unmarshal([]byte(respHeaders.String), &r.ResponseHeaders)
@@ -582,7 +643,11 @@ func GetRecordsSummary(page, pageSize int, filters RecordFilters) ([]RecordSumma
 
 	// Get total count
 	var total int
-	err := db.QueryRow("SELECT COUNT(*) FROM history"+where, filterArgs...).Scan(&total)
+	from := " FROM history"
+	if filters.Client != "" || filters.ClientVersion != "" {
+		from = historyWithClients
+	}
+	err := db.QueryRow("SELECT COUNT(*)"+from+where, filterArgs...).Scan(&total)
 	if err != nil {
 		logger.Error("Failed to count records: %v", err)
 		return []RecordSummary{}, 0
@@ -595,8 +660,8 @@ func GetRecordsSummary(page, pageSize int, filters RecordFilters) ([]RecordSumma
 	rows, err := db.Query(`
 		SELECT id, timestamp, method, path, client_ip, key_id, provider, model, user_model,
 			status_code, duration_ms, request_size, response_size,
-			input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, retry_count
-		FROM history`+where+` ORDER BY timestamp DESC, rowid DESC LIMIT ? OFFSET ?`, queryArgs...)
+			input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, retry_count,
+			COALESCE(client,''), COALESCE(client_version,'')`+historyWithClients+where+` ORDER BY timestamp DESC, history.rowid DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
 		logger.Error("Failed to query records: %v", err)
 		return []RecordSummary{}, 0
@@ -614,7 +679,7 @@ func GetRecordsSummary(page, pageSize int, filters RecordFilters) ([]RecordSumma
 
 		err := rows.Scan(&r.ID, &timestamp, &method, &path, &clientIP, &keyID, &provider, &model, &userModel,
 			&statusCode, &durationMs, &requestSize, &responseSize,
-			&inputTokens, &outputTokens, &cacheReadTokens, &cacheWriteTokens, &totalTokens, &retryCount)
+			&inputTokens, &outputTokens, &cacheReadTokens, &cacheWriteTokens, &totalTokens, &retryCount, &r.Client, &r.ClientVersion)
 		if err != nil {
 			logger.Error("Failed to scan record: %v", err)
 			continue
@@ -691,6 +756,7 @@ func GetRecord(id string) *RequestRecord {
 	if reqHeaders.Valid {
 		json.Unmarshal([]byte(reqHeaders.String), &r.RequestHeaders)
 		r.RequestHeaders = safeHeaders(r.RequestHeaders, true)
+		r.Client, r.ClientVersion = identifyClient(r.RequestHeaders)
 	}
 	if respHeaders.Valid {
 		json.Unmarshal([]byte(respHeaders.String), &r.ResponseHeaders)

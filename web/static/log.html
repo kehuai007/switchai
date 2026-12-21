@@ -119,8 +119,10 @@
         </div>
 
         <div class="card">
-            <h2 style="margin-bottom: 15px;">最近请求记录</h2>
+            <div class="history-heading"><h2>最近请求记录</h2><span id="historyCount"></span></div>
             <div class="filters">
+                <select id="filterClient" aria-label="筛选客户端"><option value="">全部客户端</option></select>
+                <select id="filterClientVersion" aria-label="筛选版本号"><option value="">全部版本</option></select>
                 <select id="filterUserModel" aria-label="筛选用户模型"><option value="">全部用户模型</option></select>
                 <select id="filterModel" aria-label="筛选上游模型"><option value="">全部上游模型</option></select>
                 <select id="filterProvider" aria-label="筛选服务商"><option value="">全部供应商</option></select>
@@ -134,6 +136,8 @@
                 <thead>
                     <tr>
                         <th>时间</th>
+                        <th>客户端</th>
+                        <th>版本号</th>
                         <th>请求ID</th>
                         <th>IP</th>
                         <th>密钥</th>
@@ -182,8 +186,11 @@
         let totalRecords = 0;
         let serverKeys = {}; // key_id -> key info
         let currentDetailRecord = null; // 当前详情弹窗里的 record，供下载按钮使用
-        const historyFilters = { request_id: '', user_model: '', model: '', provider: '', key_id: '', client_ip: '' };
+        let historyLoad = 0;
+        const historyFilters = { request_id: '', client: '', client_version: '', user_model: '', model: '', provider: '', key_id: '', client_ip: '' };
         const filterSelects = [
+            ['filterClient', 'client', '全部客户端'],
+            ['filterClientVersion', 'client_version', '全部版本'],
             ['filterUserModel', 'user_model', '全部用户模型', false],
             ['filterModel', 'model', '全部上游模型', false],
             ['filterProvider', 'provider', '全部供应商', false],
@@ -257,10 +264,60 @@
             });
         }
 
+        // Empty strings mean "all" to the API. Keep missing fields selectable.
+        const unknownClientField = '__unknown__';
+        const versionsByClient = new Map();
+        const compareValues = new Intl.Collator('zh-CN', { numeric: true }).compare;
+
+        function rememberClient(client, version) {
+            const key = client || unknownClientField;
+            if (!versionsByClient.has(key)) versionsByClient.set(key, new Set());
+            const versions = versionsByClient.get(key);
+            const size = versions.size;
+            versions.add(version || unknownClientField);
+            return versions.size !== size;
+        }
+
+        function refreshClientFilters(resetVersion = false) {
+            function render(id, key, values, all, unknown) {
+                const select = document.getElementById(id);
+                const selected = historyFilters[key];
+                const options = [new Option(all, '')];
+                if (selected && !values.has(selected)) {
+                    if (key === 'client_version' && resetVersion) historyFilters[key] = '';
+                    else values.add(selected);
+                }
+                const known = [...values].filter(v => v !== unknownClientField).sort(compareValues);
+                if (key === 'client_version') known.reverse();
+                for (const v of known) options.push(new Option(v, v));
+                if (values.has(unknownClientField)) options.push(new Option(unknown, unknownClientField));
+                select.replaceChildren(...options);
+                select.value = historyFilters[key];
+            }
+            render('filterClient', 'client', new Set(versionsByClient.keys()), '全部客户端', '未识别客户端');
+            const versions = historyFilters.client ? new Set(versionsByClient.get(historyFilters.client))
+                : new Set([...versionsByClient.values()].flatMap(values => [...values]));
+            render('filterClientVersion', 'client_version', versions, '全部版本', '未提供版本');
+        }
+
+        function includeLiveClients(records) {
+            let changed = false;
+            for (const record of records || []) {
+                if (rememberClient(record.client, record.client_version)) changed = true;
+            }
+            if (changed) refreshClientFilters();
+        }
+
+
         async function loadFilterOptions() {
             try {
                 const res = await fetch('/api/history-filter-options');
                 const data = await res.json();
+                versionsByClient.clear();
+                for (const [client, versions] of Object.entries(data.versions_by_client || {})) {
+                    for (const version of versions) rememberClient(client, version);
+                }
+                refreshClientFilters();
                 const mapping = {
                     user_model: data.user_models || [],
                     model: data.models || [],
@@ -269,6 +326,7 @@
                     client_ip: data.client_ips || [],
                 };
                 filterSelects.forEach(([id, key, placeholder, isKey]) => {
+                    if (!mapping[key]) return;
                     fillFilterSelect(id, mapping[key], placeholder, isKey);
                     document.getElementById(id).value = historyFilters[key] || '';
                 });
@@ -278,9 +336,11 @@
         }
 
         function onHistoryFilterChange() {
+            const previousClient = historyFilters.client;
             filterSelects.forEach(([id, key]) => {
                 historyFilters[key] = document.getElementById(id).value;
             });
+            if (previousClient !== historyFilters.client) refreshClientFilters(true);
             historyFilters.request_id = document.getElementById('filterRequestId').value.trim();
             loadHistory(1);
         }
@@ -292,6 +352,7 @@
             });
             historyFilters.request_id = '';
             document.getElementById('filterRequestId').value = '';
+            refreshClientFilters();
             loadHistory(1);
         }
 
@@ -302,8 +363,9 @@
                     return false;
                 }
             }
-            for (const [id, key] of filterSelects) {
-                if (historyFilters[key] && (record[key] || '') !== historyFilters[key]) {
+            for (const [, key] of filterSelects) {
+                const fallback = key === 'client' || key === 'client_version' ? unknownClientField : '';
+                if (historyFilters[key] && (record[key] || fallback) !== historyFilters[key]) {
                     return false;
                 }
             }
@@ -479,6 +541,7 @@
         }
 
         async function loadHistory(page = 1) {
+            const request = ++historyLoad;
             try {
                 const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
                 Object.entries(historyFilters).forEach(([key, value]) => {
@@ -486,6 +549,8 @@
                 });
                 const res = await fetch(`/api/history?${params.toString()}`);
                 const data = await res.json();
+                if (request !== historyLoad) return;
+                includeLiveClients(data.records);
                 currentPage = page;
                 totalRecords = data.total;
                 updateHistoryTable(data.records);
@@ -506,13 +571,15 @@
             const openAI = record.path?.startsWith('/v1/chat') || record.path === '/v1/responses';
             return `
                 <td data-label="时间" class="summary-cell">${formatTime(record.timestamp)}</td>
+                <td data-label="客户端" class="summary-cell record-client">${escapeHtml(record.client || '未识别')}</td>
+                <td data-label="版本号" class="summary-cell record-version">${record.client_version ? `<code>${escapeHtml(record.client_version)}</code>` : '未提供'}</td>
                 <td data-label="请求 ID" style="color: #999; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; cursor: pointer;" title="点击复制 ${record.id}" onclick="copyText('${record.id}')">${shortId(record.id)}</td>
                 <td data-label="IP 地址">${escapeHtml(record.client_ip || '-')}</td>
                 <td data-label="密钥"><button type="button" class="log-link" onclick="showKeyDetail('${record.key_id}')">${escapeHtml(getKeyRemark(record.key_id))}</button></td>
-                <td data-label="服务商" class="summary-cell">${escapeHtml(record.provider || '-')}</td>
+                <td data-label="服务商" class="summary-cell record-provider">${escapeHtml(record.provider || '-')}</td>
                 <td data-label="用户模型">${escapeHtml(record.user_model || '-')}</td>
-                <td data-label="上游模型" class="summary-cell">${escapeHtml(record.model || '-')}</td>
-                <td data-label="协议" class="summary-cell"><span class="badge ${openAI ? 'badge-stream' : 'badge-non-stream'}">${openAI ? 'OpenAI' : 'Anthropic'}</span></td>
+                <td data-label="上游模型" class="summary-cell record-model">${escapeHtml(record.model || '-')}</td>
+                <td data-label="协议" class="summary-cell record-protocol"><span class="badge ${openAI ? 'badge-stream' : 'badge-non-stream'}">${openAI ? 'OpenAI' : 'Anthropic'}</span></td>
                 <td data-label="重试次数">${record.retry_count > 0 ? `<span class="badge badge-retry">${record.retry_count}</span>` : '0'}</td>
                 <td data-label="输入 Token">${formatToken(record.input_tokens || 0)}</td>
                 <td data-label="输出 Token">${formatToken(record.output_tokens || 0)}</td>
@@ -529,12 +596,14 @@
             const recordsTable = document.getElementById('recordsTable');
             if (records && records.length > 0) {
                 recordsTable.innerHTML = records.map(record => '<tr>' + recordCells(record) + '</tr>').join('');
+                records.forEach((record, i) => { recordsTable.rows[i].dataset.recordId = record.id; });
             } else {
-                recordsTable.innerHTML = '<tr data-empty><td colspan="17" style="text-align: center; color: #999; padding: 20px;">暂无记录</td></tr>';
+                recordsTable.innerHTML = '<tr data-empty><td colspan="19" style="text-align: center; color: #999; padding: 20px;">暂无记录</td></tr>';
             }
         }
 
         function updatePagination() {
+            document.getElementById('historyCount').textContent = '共 ' + totalRecords.toLocaleString() + ' 条';
             const totalPages = Math.ceil(totalRecords / pageSize);
             const pagination = document.getElementById('recordsPagination');
 
@@ -683,7 +752,7 @@
                 `;
                 document.getElementById('detailRequestId').onclick = () => copyText(record.id);
                 document.getElementById('detailKey').onclick = () => showKeyDetail(record.key_id);
-                BodyReader.mountHeaders(document.getElementById('requestHeadersBlock'), record.request_headers);
+                BodyReader.mountHeaders(document.getElementById('requestHeadersBlock'), record.request_headers, record);
                 BodyReader.mount(document.getElementById('requestBodyBlock'), record.request_body, true);
                 BodyReader.mount(document.getElementById('responseBodyBlock'), record.response_body, false);
                 modalBody.scrollTop = 0;
@@ -743,7 +812,7 @@
             lines.push(`请求大小:  ${formatBytes(r.request_size || 0)}`);
             lines.push(`响应大小:  ${formatBytes(r.response_size || 0)}`);
             lines.push('');
-            const { client, rows } = BodyReader.requestInfo(r.request_headers);
+            const { client, rows } = BodyReader.requestInfo(r.request_headers, r);
             if (rows.length) {
                 lines.push('[请求头]', sub);
                 if (client) lines.push('客户端: ' + client);
@@ -894,13 +963,6 @@
                 providerStatsDiv.innerHTML = '<p style="color: #999; text-align: center; padding: 20px;">暂无统计数据</p>';
             }
 
-            // 更新最近记录
-            const recordsTable = document.getElementById('recordsTable');
-            if (data.recent_records && data.recent_records.length > 0) {
-                // Don't update table here, use loadHistory instead
-            } else {
-                recordsTable.innerHTML = '<tr data-empty><td colspan="17" style="text-align: center; color: #999; padding: 20px;">暂无记录</td></tr>';
-            }
         }
 
         function connectWebSocket() {
@@ -915,20 +977,19 @@
             ws.onmessage = (event) => {
                 const data = JSON.parse(event.data);
                 if (data.type === 'history') {
+                    includeLiveClients(data.records);
                     // 有筛选条件时，以 HTTP /api/history 查询结果为准，忽略 WS 的未筛选初始推送
-                    if (Object.values(historyFilters).some(v => v)) return;
+                    if (Object.values(historyFilters).some(Boolean) || currentPage !== 1) {
+                        loadHistory(currentPage);
+                        return;
+                    }
                     // 初始加载历史记录
                     currentPage = 1;
                     totalRecords = data.total || data.records?.length || 0;
                     updateHistoryTable(data.records);
                     updatePagination();
                 } else if (data.id) {
-                    // 单条新记录：只有命中当前筛选条件才计入并插入表格
-                    if (recordMatchesFilters(data)) {
-                        totalRecords = Math.min(1000, totalRecords + 1);
-                        prependRecord(data);
-                        updatePagination();
-                    }
+                    updateLiveHistory(data);
                 }
             };
 
@@ -971,6 +1032,34 @@
             };
         }
 
+        function updateLiveHistory(record) {
+            const old = record.expired;
+            const table = document.getElementById('recordsTable');
+            if (old?.last_version) {
+                const key = old.client || unknownClientField;
+                const versions = versionsByClient.get(key);
+                versions?.delete(old.client_version || unknownClientField);
+                if (!versions?.size) versionsByClient.delete(key);
+            }
+            if (rememberClient(record.client, record.client_version) || old?.last_version) refreshClientFilters();
+            const added = recordMatchesFilters(record);
+            const removed = old && recordMatchesFilters(old);
+            if (!added && !removed) return;
+            if (added && Array.from(table.rows).some(row => row.dataset.recordId === record.id)) return;
+            const expiredRow = removed && Array.from(table.rows).find(row => row.dataset.recordId === old.id);
+            if (removed) totalRecords = Math.max(0, totalRecords - 1);
+            if (expiredRow) expiredRow.remove();
+            if (added) {
+                totalRecords = Math.min(1000, totalRecords + 1);
+                prependRecord(record);
+            }
+            if (!totalRecords) updateHistoryTable([]);
+            if (currentPage > 1 && expiredRow) {
+                loadHistory(Math.max(1, Math.min(currentPage, Math.ceil(totalRecords / pageSize))));
+            }
+            updatePagination();
+        }
+
         // 将新记录插入到表格顶部（仅在首页且命中筛选条件时）
         function prependRecord(record) {
             if (currentPage !== 1 || !recordMatchesFilters(record)) return;
@@ -982,6 +1071,7 @@
             }
 
             const tr = document.createElement('tr');
+            tr.dataset.recordId = record.id;
             tr.innerHTML = recordCells(record);
             recordsTable.insertBefore(tr, recordsTable.firstChild);
 

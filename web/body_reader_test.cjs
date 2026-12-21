@@ -135,3 +135,9 @@ test('legacy and multi-value header rows exclude credentials and keep safe value
     assert.deepEqual(info.rows.find(([key])=>key==='Accept'), ['Accept','application/json, text/event-stream']);
     assert.ok(!JSON.stringify(info).includes('dummy'));
 });
+
+test('history list, header summary and export share the client identity', () => {
+    const headers = { 'User-Agent': 'MiniMaxCode' };
+    assert.equal(requestInfo(headers, { client: 'MiniMaxCode', client_version: '' }).client, 'MiniMaxCode');
+    assert.equal(requestInfo(headers, { client: 'Codex CLI', client_version: '0.99.0' }).client, 'Codex CLI 0.99.0');
+});

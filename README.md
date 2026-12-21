@@ -170,8 +170,8 @@ sudo ./switchai-linux-amd64 -uninstall
 ### 页面说明
 
 1. **首页** (`/`) - 提供商管理、模型映射、服务器密钥、配额卡片、密钥今日统计
-2. **Token 统计** (`/log.html`) - 全局 Token / 费用使用统计
-3. **请求历史** (`/history.html`) - 详细的请求 / 响应历史记录
+2. **使用统计** (`/stats.html`) - 按模型和日期查看 Token 使用情况
+3. **请求历史** (`/log.html`) - 分页筛选请求记录并查看请求和响应详情
 
 ### 首页关键功能
 
@@ -189,7 +189,9 @@ sudo ./switchai-linux-amd64 -uninstall
 
 - **分页浏览**：最近 1000 条请求，每页 20 条
 - **毫秒级时间戳**：精确到毫秒的时间显示 `2026-06-30 16:04:12.345`
-- **详情查看**：点击 "View Details" 查看完整请求 / 响应（含 headers、body、token、费用、模型映射）
+- **客户端与版本号** 在桌面列表和手机卡片上直接显示。可单独筛选或与模型、供应商、密钥等条件组合筛选。选择客户端后，版本下拉框会列出该客户端在最近 1,000 条记录中出现过的版本。
+- **识别范围** 以网关实际收到的 `User-Agent` 等字段为准。转发服务可能改写这些字段。客户端无法识别或缺少版本号时，可以选「未识别客户端」或「未提供版本」。列表和实时推送不含完整请求头。
+- **详情查看** 点击「详情」可查看筛选后的请求头、对话内容、流式响应和用量。
 - **JSON 格式化**：一键格式化 JSON 请求 / 响应体
 
 ## 模型路由与 `/v1/models`
@@ -328,7 +330,8 @@ Authorization: Bearer <provider.APIKey>
 - `GET    /api/stats/daily` - 今日 + 历史每日摘要
 - `POST   /api/stats/reset` - 重置所有统计
 - `POST   /api/stats/reset/:provider_id` - 重置指定 provider 统计
-- `GET    /api/history?page=1&page_size=20` - 分页历史
+- `GET    /api/history?page=1&page_size=20` - 分页历史。可用 `client` 和 `client_version` 精确匹配，值为 `__unknown__` 时匹配缺失值。
+- `GET    /api/history-filter-options` - 提供当前客户端、版本号及对应关系（`clients`、`client_versions`、`versions_by_client`）。
 - `GET    /api/history/:id` - 单条历史详情
 
 ### WebSocket

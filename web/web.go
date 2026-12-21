@@ -1197,12 +1197,14 @@ func getHistory(c *gin.Context) {
 	}
 
 	filters := history.RecordFilters{
-		RequestID: c.Query("request_id"),
-		UserModel: c.Query("user_model"),
-		Model:     c.Query("model"),
-		Provider:  c.Query("provider"),
-		KeyID:     c.Query("key_id"),
-		ClientIP:  c.Query("client_ip"),
+		RequestID:     c.Query("request_id"),
+		UserModel:     c.Query("user_model"),
+		Model:         c.Query("model"),
+		Provider:      c.Query("provider"),
+		KeyID:         c.Query("key_id"),
+		ClientIP:      c.Query("client_ip"),
+		Client:        c.Query("client"),
+		ClientVersion: c.Query("client_version"),
 	}
 	records, total := history.GetRecordsSummary(page, pageSize, filters)
 	c.JSON(http.StatusOK, gin.H{
