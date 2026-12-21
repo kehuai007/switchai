@@ -19,6 +19,8 @@ import (
 )
 
 type RequestRecord struct {
+	RouteSummary
+	Route            []RouteStep `json:"route,omitempty"`
 	ID               string      `json:"id"`
 	Timestamp        time.Time   `json:"timestamp"`
 	Method           string      `json:"method"`
@@ -49,6 +51,7 @@ type RequestRecord struct {
 
 // Only the fields needed to remove a matching row and update live filter options.
 type expiredRecord struct {
+	RouteFlags    string `json:"route_flags"`
 	ID            string `json:"id"`
 	Client        string `json:"client"`
 	ClientVersion string `json:"client_version"`
@@ -62,6 +65,7 @@ type expiredRecord struct {
 
 // RecordFilters 是请求记录的筛选条件；空值表示不限制。
 type RecordFilters struct {
+	Route         string
 	RequestID     string
 	UserModel     string
 	Model         string
@@ -73,7 +77,7 @@ type RecordFilters struct {
 }
 
 func (f RecordFilters) empty() bool {
-	return f.RequestID == "" && f.UserModel == "" && f.Model == "" &&
+	return f.Route == "" && f.RequestID == "" && f.UserModel == "" && f.Model == "" &&
 		f.Provider == "" && f.KeyID == "" && f.ClientIP == "" && f.Client == "" && f.ClientVersion == ""
 }
 
@@ -106,6 +110,10 @@ func (f RecordFilters) whereClause() (string, []interface{}) {
 	}
 	clientFilter("client", f.Client)
 	clientFilter("client_version", f.ClientVersion)
+	if f.Route != "" {
+		conds = append(conds, "instr(',' || route_flags || ',', ?) > 0")
+		args = append(args, ","+f.Route+",")
+	}
 	if len(conds) == 0 {
 		return "", nil
 	}
@@ -212,7 +220,7 @@ func initDB() error {
 		PRIMARY KEY (kind, value)
 	);
 	`
-	_, err := db.Exec(schema + clientSchema)
+	_, err := db.Exec(schema + clientSchema + routeSchema)
 	if err != nil {
 		return err
 	}
@@ -369,6 +377,9 @@ func buildBroadcastMessage(record RequestRecord) gin.H {
 		"cache_write_tokens": record.CacheWriteTokens,
 		"total_tokens":       record.TotalTokens,
 		"retry_count":        record.RetryCount,
+		"attempt_count":      record.AttemptCount,
+		"switch_count":       record.SwitchCount,
+		"route_flags":        record.RouteFlags,
 	}
 }
 
@@ -444,6 +455,7 @@ func AddRecord(record RequestRecord) {
 	if !active || (record.expired != nil && record.expired.ID == record.ID) {
 		return
 	}
+	record.Route = nil
 	record.RequestBody, record.ResponseBody = "", ""
 	record.RequestHeaders, record.ResponseHeaders = nil, nil
 	select {
@@ -484,6 +496,9 @@ func persist(record *RequestRecord) error {
 	if err != nil {
 		return err
 	}
+	if err := saveRoute(tx, record); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(insertClient, record.ID, record.Client, record.ClientVersion); err != nil {
 		return err
 	}
@@ -500,10 +515,10 @@ func persist(record *RequestRecord) error {
 	// correct without polling the history endpoint on every message.
 	var old expiredRecord
 	err = tx.QueryRow(`SELECT id, COALESCE(client,''), COALESCE(client_version,''), COALESCE(client_ip,''),
-          COALESCE(key_id,''), COALESCE(provider,''), COALESCE(user_model,''), COALESCE(model,'')`+
-		historyWithClients+` WHERE history.rowid=(SELECT rowid FROM history
+          COALESCE(key_id,''), COALESCE(provider,''), COALESCE(user_model,''), COALESCE(model,''), COALESCE(route_flags,'')`+
+		historyWithClients+routeJoin+` WHERE history.rowid=(SELECT rowid FROM history
           ORDER BY timestamp DESC, rowid DESC LIMIT 1 OFFSET 1000)`).Scan(
-		&old.ID, &old.Client, &old.ClientVersion, &old.ClientIP, &old.KeyID, &old.Provider, &old.UserModel, &old.Model)
+		&old.ID, &old.Client, &old.ClientVersion, &old.ClientIP, &old.KeyID, &old.Provider, &old.UserModel, &old.Model, &old.RouteFlags)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
@@ -521,6 +536,7 @@ func persist(record *RequestRecord) error {
 
 // RecordSummary 列表展示用的精简记录
 type RecordSummary struct {
+	RouteSummary
 	ID               string    `json:"id"`
 	Timestamp        time.Time `json:"timestamp"`
 	Method           string    `json:"method"`
@@ -565,8 +581,8 @@ func GetRecords(page, pageSize int) ([]RequestRecord, int) {
 		SELECT id, timestamp, method, path, client_ip, key_id, provider, model, user_model,
 			status_code, duration_ms, request_body, response_body, request_headers, response_headers,
 			request_size, response_size, input_tokens, output_tokens,
-			cache_read_tokens, cache_write_tokens, total_tokens, retry_count
-		FROM history ORDER BY timestamp DESC, rowid DESC LIMIT ? OFFSET ?`, pageSize, offset)
+			cache_read_tokens, cache_write_tokens, total_tokens, retry_count,COALESCE(steps,'')
+		FROM history`+routeJoin+` ORDER BY timestamp DESC, history.rowid DESC LIMIT ? OFFSET ?`, pageSize, offset)
 	if err != nil {
 		logger.Error("Failed to query records: %v", err)
 		return []RequestRecord{}, 0
@@ -581,13 +597,14 @@ func GetRecords(page, pageSize int) ([]RequestRecord, int) {
 		var method, path, clientIP, keyID, provider, model, userModel sql.NullString
 		var statusCode, durationMs, inputTokens, outputTokens sql.NullInt64
 		var cacheReadTokens, cacheWriteTokens, totalTokens sql.NullInt64
+		var routeJSON string
 		var requestBody, responseBody sql.NullString
 		var requestSize, responseSize sql.NullInt64
 
 		err := rows.Scan(&r.ID, &timestamp, &method, &path, &clientIP, &keyID, &provider, &model, &userModel,
 			&statusCode, &durationMs, &requestBody, &responseBody, &reqHeaders, &respHeaders,
 			&requestSize, &responseSize, &inputTokens, &outputTokens,
-			&cacheReadTokens, &cacheWriteTokens, &totalTokens, &r.RetryCount)
+			&cacheReadTokens, &cacheWriteTokens, &totalTokens, &r.RetryCount, &routeJSON)
 		if err != nil {
 			logger.Error("Failed to scan record: %v", err)
 			continue
@@ -603,6 +620,9 @@ func GetRecords(page, pageSize int) ([]RequestRecord, int) {
 		r.UserModel = userModel.String
 		r.StatusCode = int(statusCode.Int64)
 		r.Duration = durationMs.Int64
+		if routeJSON != "" && json.Unmarshal([]byte(routeJSON), &r.Route) == nil {
+			r.summarizeRoute()
+		}
 		r.RequestBody = requestBody.String
 		r.ResponseBody = responseBody.String
 		r.RequestSize = requestSize.Int64
@@ -647,6 +667,9 @@ func GetRecordsSummary(page, pageSize int, filters RecordFilters) ([]RecordSumma
 	if filters.Client != "" || filters.ClientVersion != "" {
 		from = historyWithClients
 	}
+	if filters.Route != "" {
+		from += routeJoin
+	}
 	err := db.QueryRow("SELECT COUNT(*)"+from+where, filterArgs...).Scan(&total)
 	if err != nil {
 		logger.Error("Failed to count records: %v", err)
@@ -661,7 +684,7 @@ func GetRecordsSummary(page, pageSize int, filters RecordFilters) ([]RecordSumma
 		SELECT id, timestamp, method, path, client_ip, key_id, provider, model, user_model,
 			status_code, duration_ms, request_size, response_size,
 			input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, retry_count,
-			COALESCE(client,''), COALESCE(client_version,'')`+historyWithClients+where+` ORDER BY timestamp DESC, history.rowid DESC LIMIT ? OFFSET ?`, queryArgs...)
+			COALESCE(client,''), COALESCE(client_version,''),`+routeColumns+historyWithClients+routeJoin+where+` ORDER BY timestamp DESC, history.rowid DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
 		logger.Error("Failed to query records: %v", err)
 		return []RecordSummary{}, 0
@@ -679,7 +702,7 @@ func GetRecordsSummary(page, pageSize int, filters RecordFilters) ([]RecordSumma
 
 		err := rows.Scan(&r.ID, &timestamp, &method, &path, &clientIP, &keyID, &provider, &model, &userModel,
 			&statusCode, &durationMs, &requestSize, &responseSize,
-			&inputTokens, &outputTokens, &cacheReadTokens, &cacheWriteTokens, &totalTokens, &retryCount, &r.Client, &r.ClientVersion)
+			&inputTokens, &outputTokens, &cacheReadTokens, &cacheWriteTokens, &totalTokens, &retryCount, &r.Client, &r.ClientVersion, &r.AttemptCount, &r.SwitchCount, &r.RouteFlags)
 		if err != nil {
 			logger.Error("Failed to scan record: %v", err)
 			continue
@@ -717,6 +740,7 @@ func GetRecord(id string) *RequestRecord {
 	var method, path, clientIP, keyID, provider, model, userModel sql.NullString
 	var statusCode, durationMs, inputTokens, outputTokens sql.NullInt64
 	var cacheReadTokens, cacheWriteTokens, totalTokens sql.NullInt64
+	var routeJSON string
 	var requestBody, responseBody sql.NullString
 	var requestSize, responseSize sql.NullInt64
 
@@ -724,11 +748,11 @@ func GetRecord(id string) *RequestRecord {
 		SELECT id, timestamp, method, path, client_ip, key_id, provider, model, user_model,
 			status_code, duration_ms, request_body, response_body, request_headers, response_headers,
 			request_size, response_size, input_tokens, output_tokens,
-			cache_read_tokens, cache_write_tokens, total_tokens, retry_count
-		FROM history WHERE id = ?`, id).Scan(&r.ID, &timestamp, &method, &path, &clientIP, &keyID, &provider, &model, &userModel,
+			cache_read_tokens, cache_write_tokens, total_tokens, retry_count,COALESCE(steps,'')
+		FROM history`+routeJoin+` WHERE id = ?`, id).Scan(&r.ID, &timestamp, &method, &path, &clientIP, &keyID, &provider, &model, &userModel,
 		&statusCode, &durationMs, &requestBody, &responseBody, &reqHeaders, &respHeaders,
 		&requestSize, &responseSize, &inputTokens, &outputTokens,
-		&cacheReadTokens, &cacheWriteTokens, &totalTokens, &r.RetryCount)
+		&cacheReadTokens, &cacheWriteTokens, &totalTokens, &r.RetryCount, &routeJSON)
 	if err != nil {
 		return nil
 	}
@@ -743,6 +767,9 @@ func GetRecord(id string) *RequestRecord {
 	r.UserModel = userModel.String
 	r.StatusCode = int(statusCode.Int64)
 	r.Duration = durationMs.Int64
+	if routeJSON != "" && json.Unmarshal([]byte(routeJSON), &r.Route) == nil {
+		r.summarizeRoute()
+	}
 	r.RequestBody = requestBody.String
 	r.ResponseBody = responseBody.String
 	r.RequestSize = requestSize.Int64

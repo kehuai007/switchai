@@ -59,6 +59,7 @@
         .token-value.cost { color: #ffd700; }
     </style>
     <link rel="stylesheet" href="/static/app.css">
+    <link rel="stylesheet" href="/static/routing.css">
     <link rel="stylesheet" href="/static/body-reader.css">
     <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
 </head>
@@ -128,6 +129,22 @@
                 <select id="filterProvider" aria-label="筛选服务商"><option value="">全部供应商</option></select>
                 <select id="filterKey" aria-label="筛选密钥"><option value="">全部密钥</option></select>
                 <select id="filterClientIP" aria-label="筛选IP 地址"><option value="">全部 IP</option></select>
+                <select id="filterRoute" aria-label="筛选转发轨迹">
+                    <option value="">全部路由</option>
+                    <option value="switched">发生切换</option>
+                    <option value="retried">同目标重试</option>
+                    <option value="image_switched">拒图后切换</option>
+                    <option value="image_unsupported">模型拒图</option>
+                    <option value="image_route">含图直达</option>
+                    <option value="image_conversion">图片无法转换</option>
+                    <option value="protocol">协议不兼容</option>
+                    <option value="http_429">限流</option>
+                    <option value="quota">配额不足</option>
+                    <option value="cooldown">冷却或恢复中</option>
+                    <option value="timeout">超时</option>
+                    <option value="canceled">客户端取消</option>
+                    <option value="failed">最终失败</option>
+                </select>
                 <input type="text" id="filterRequestId" aria-label="筛选请求 ID" placeholder="请求ID（支持前缀）" title="支持短 ID 或完整 request_id">
                 <button class="btn-primary" onclick="clearHistoryFilters()">清除筛选</button>
             </div>
@@ -145,7 +162,7 @@
                         <th>用户模型</th>
                         <th>模型</th>
                         <th>类型</th>
-                        <th>重试</th>
+                        <th>重试 / 切换</th>
                         <th>输入Token</th>
                         <th>输出Token</th>
                         <th>缓存读</th>
@@ -178,6 +195,7 @@
     </div>
 
     <script src="/static/body-reader.js"></script>
+    <script src="/static/routing.js"></script>
     <script>
         let ws;
         let wsStats;
@@ -187,7 +205,7 @@
         let serverKeys = {}; // key_id -> key info
         let currentDetailRecord = null; // 当前详情弹窗里的 record，供下载按钮使用
         let historyLoad = 0;
-        const historyFilters = { request_id: '', client: '', client_version: '', user_model: '', model: '', provider: '', key_id: '', client_ip: '' };
+        const historyFilters = { route: '', request_id: '', client: '', client_version: '', user_model: '', model: '', provider: '', key_id: '', client_ip: '' };
         const filterSelects = [
             ['filterClient', 'client', '全部客户端'],
             ['filterClientVersion', 'client_version', '全部版本'],
@@ -196,6 +214,7 @@
             ['filterProvider', 'provider', '全部供应商', false],
             ['filterKey', 'key_id', '全部密钥', true],
             ['filterClientIP', 'client_ip', '全部 IP', false],
+            ['filterRoute', 'route', '全部路由'],
         ];
 
         async function loadServerKeys() {
@@ -364,6 +383,10 @@
                 }
             }
             for (const [, key] of filterSelects) {
+                if (key === 'route') {
+                    if (historyFilters.route && !(record.route_flags || '').split(',').includes(historyFilters.route)) return false;
+                    continue;
+                }
                 const fallback = key === 'client' || key === 'client_version' ? unknownClientField : '';
                 if (historyFilters[key] && (record[key] || fallback) !== historyFilters[key]) {
                     return false;
@@ -580,7 +603,10 @@
                 <td data-label="用户模型">${escapeHtml(record.user_model || '-')}</td>
                 <td data-label="上游模型" class="summary-cell record-model">${escapeHtml(record.model || '-')}</td>
                 <td data-label="协议" class="summary-cell record-protocol"><span class="badge ${openAI ? 'badge-stream' : 'badge-non-stream'}">${openAI ? 'OpenAI' : 'Anthropic'}</span></td>
-                <td data-label="重试次数">${record.retry_count > 0 ? `<span class="badge badge-retry">${record.retry_count}</span>` : '0'}</td>
+                <td data-label="重试 / 切换" class="summary-cell record-route">
+                    ${record.retry_count || 0} / ${record.route_flags
+                        ? (record.switch_count ? `<strong>${record.switch_count}</strong>` : '0') : '未记录'}
+                </td>
                 <td data-label="输入 Token">${formatToken(record.input_tokens || 0)}</td>
                 <td data-label="输出 Token">${formatToken(record.output_tokens || 0)}</td>
                 <td data-label="缓存读">${formatToken(record.cache_read_tokens || 0)}</td>
@@ -744,6 +770,7 @@
                             </div>
                         </div>
                     </details>
+                    ${routeTimeline(record)}
                     <details class="reader-headers" id="requestHeadersBlock"></details>
                     <div class="reader-panels">
                         <section class="reader-panel" id="requestBodyBlock" aria-label="请求体"></section>
@@ -809,6 +836,10 @@
             lines.push(`状态码:    ${r.status_code}`);
             lines.push(`耗时:      ${formatDuration(r.duration_ms)}`);
             lines.push(`重试次数:  ${r.retry_count || 0}`);
+            lines.push('转发轨迹  ' + (r.route?.length ? `发送 ${r.attempt_count} 次，切换 ${r.switch_count} 次` : '未记录'));
+            for (const s of r.route || []) {
+                lines.push(`+${s.offset_ms}ms ${s.provider} / ${s.model} ${s.protocol} ${s.attempt ? '第 ' + s.attempt + ' 次' : '跳过'} ${routeReason(s.reason)} ${s.status || '-'} ${s.duration_ms}ms 图片块 ${s.images} Token ${s.total_tokens || '-'}`);
+            }
             lines.push(`请求大小:  ${formatBytes(r.request_size || 0)}`);
             lines.push(`响应大小:  ${formatBytes(r.response_size || 0)}`);
             lines.push('');

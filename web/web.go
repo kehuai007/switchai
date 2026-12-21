@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -140,6 +141,8 @@ func RegisterRoutes(r *gin.Engine) {
 
 		// 提供商管理
 		api.GET("/providers", getProviders)
+		api.GET("/providers/health", func(c *gin.Context) { c.JSON(http.StatusOK, proxy.HealthSnapshot()) })
+		api.POST("/providers/:id/reachability", probeProvider)
 		api.POST("/providers", addProvider)
 		api.PUT("/providers/:id", updateProvider)
 		api.DELETE("/providers/:id", deleteProvider)
@@ -645,7 +648,9 @@ func updateProvider(c *gin.Context) {
 		return
 	}
 	id := c.Param("id")
+	changedConnection := false
 	p, err := config.GetConfig().EditProvider(id, func(p *config.Provider) {
+		changedConnection = body.APIKey != "" || body.BaseURL != nil && *body.BaseURL != p.BaseURL || body.OpenAI != nil && *body.OpenAI != p.IsOpenAIFormat
 		if body.Name != nil {
 			p.Name = *body.Name
 		}
@@ -673,6 +678,9 @@ func updateProvider(c *gin.Context) {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
+	if changedConnection {
+		proxy.ForgetHealth(id)
+	}
 	broadcastConfigChange(c, "provider_updated", id)
 	p.APIKey = ""
 	c.JSON(200, p)
@@ -690,6 +698,7 @@ func deleteProvider(c *gin.Context) {
 	}
 	// Prune in-memory quota state so deleted providers don't leak forever.
 	quota.PurgeProvider(id)
+	proxy.ForgetHealth(id)
 	broadcastConfigChange(c, "provider_deleted", id)
 	c.JSON(http.StatusOK, gin.H{"message": "Provider deleted"})
 }
@@ -826,6 +835,48 @@ func activateProvider(c *gin.Context) {
 		"message":   "Provider activation toggled",
 		"is_active": provider.IsActive,
 	})
+}
+
+// Probe the saved protocol's chat route with no credentials, model or prompt.
+// An HTTP response (including 401 or 400) is distinct from a successful model call.
+func probeProvider(c *gin.Context) {
+	p := config.GetConfig().GetProviderByID(c.Param("id"))
+	if p == nil {
+		c.JSON(404, gin.H{"error": "provider not found"})
+		return
+	}
+	base, err := url.Parse(strings.TrimSpace(p.BaseURL))
+	if err != nil || base.Hostname() == "" || (base.Scheme != "http" && base.Scheme != "https") {
+		c.JSON(400, gin.H{"error": "上游地址无效"})
+		return
+	}
+	// Only retain the origin and bridge path. Drop userinfo, query keys and
+	// fragments before appending the endpoint, preserving escaped path segments.
+	origin := url.URL{Scheme: base.Scheme, Host: base.Host}
+	path := base.EscapedPath()
+	// Match gateway routing when the saved address already includes an endpoint.
+	if prefix, _, found := strings.Cut(path, "/v1/"); found {
+		path = prefix + "/v1"
+	}
+	target := config.Provider{BaseURL: origin.String() + path, IsOpenAIFormat: p.IsOpenAIFormat}
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, target.ChatEndpointURL(), strings.NewReader("{}"))
+	if err != nil {
+		c.JSON(400, gin.H{"error": "上游地址无效"})
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if !p.IsOpenAIFormat {
+		req.Header.Set("Anthropic-Version", "2023-06-01")
+	}
+	cl := http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	start := time.Now()
+	resp, err := cl.Do(req)
+	result := gin.H{"path": req.URL.EscapedPath(), "reachable": err == nil, "latency_ms": time.Since(start).Milliseconds()}
+	if err == nil {
+		resp.Body.Close()
+		result["status"] = resp.StatusCode
+	}
+	c.JSON(http.StatusOK, result)
 }
 
 var connectionTestClient = &http.Client{Timeout: 5 * time.Minute}
@@ -1197,6 +1248,7 @@ func getHistory(c *gin.Context) {
 	}
 
 	filters := history.RecordFilters{
+		Route:         c.Query("route"),
 		RequestID:     c.Query("request_id"),
 		UserModel:     c.Query("user_model"),
 		Model:         c.Query("model"),
@@ -1259,7 +1311,7 @@ func validateKeyMappingInput(m *config.ModelMapping) string {
 		if m.FallbackProviderID == "" || m.FallbackProviderModel == "" {
 			return "fallback provider and model are required when fallback enabled"
 		}
-		if p := config.GetConfig().GetProviderByID(m.FallbackProviderID); p == nil || !p.IsActive {
+		if p := config.GetConfig().GetProviderByID(m.FallbackProviderID); p == nil || (!p.IsActive && (m.Routing == nil || !m.Routing.FirstDisabled)) {
 			return "兜底服务商不存在或已停用"
 		}
 	}
@@ -1280,6 +1332,10 @@ func addKeyMapping(c *gin.Context) {
 	}
 
 	created, err := config.GetConfig().AddMapping(keyID, m)
+	if errors.Is(err, config.ErrInvalidRoute) {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			c.JSON(http.StatusConflict, gin.H{"error": "duplicate user model name"})
@@ -1308,6 +1364,10 @@ func updateKeyMapping(c *gin.Context) {
 	}
 
 	if err := config.GetConfig().UpdateMapping(keyID, mappingID, m); err != nil {
+		if errors.Is(err, config.ErrInvalidRoute) {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}

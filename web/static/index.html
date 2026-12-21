@@ -189,6 +189,7 @@
         .quota-block-threshold { font-size: 11px; margin-left: 4px; padding: 0 2px; vertical-align: middle; }
     </style>
     <link rel="stylesheet" href="/static/app.css">
+    <link rel="stylesheet" href="/static/routing.css">
     <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
 </head>
 <body class="index-page">
@@ -445,7 +446,7 @@
                 </div>
                 <div id="testResult" class="hidden" style="margin-bottom: 15px; padding: 10px; border-radius: 4px; font-size: 14px; white-space: pre-wrap; max-height: 300px; overflow-y: auto;"></div>
                 <div class="form-actions">
-                    <button type="button" class="btn-warning" onclick="testProvider()">测试连接</button>
+                    <button type="button" class="btn-warning" onclick="testProvider()">测试模型</button>
                     <button type="button" class="btn-neutral" onclick="hideEditModal()">取消</button>
                     <button type="submit" class="btn-success">保存</button>
                 </div>
@@ -501,7 +502,7 @@
                 </div>
                 <div style="border-top: 1px solid #e2e8f0; padding-top: 15px; margin-top: 10px;">
                     <h4 style="margin-bottom: 10px; color: #4a5568;">模型映射</h4>
-                    <p style="font-size: 12px; color: #666; margin-bottom: 10px;">为每个用户侧模型名指定目标 provider 和实际模型名。开启兜底后，主模型不可用或明确拒绝图片时切换一次。主模型仅支持文本时，可勾选「含图直达兜底」并选择支持图片的备用模型。该选项也适用于历史消息和工具结果中的图片。</p>
+                    <p style="font-size: 12px; color: #666; margin-bottom: 10px;">表格显示主目标和第一个备用目标。点「路由策略」可添加或调整备用顺序、超时和尝试次数。主模型仅支持文本时，可勾选「含图直达兜底」。历史消息和工具结果中的图片也会触发直达。</p>
                     <table id="mappingsTable" style="width: 100%; border-collapse: collapse;">
                         <thead>
                             <tr style="background: #f7fafc;">
@@ -578,7 +579,10 @@
         </div>
     </div>
 
+    <script src="/static/routing.js"></script>
     <script>
+        setInterval(refreshHealth, 5000);
+        document.addEventListener('visibilitychange', refreshHealth);
         let providers = [];
         let pendingQuotaUpdates = []; // {pid, q} items received before loadProviders() populates `providers`
         let ws = null;
@@ -1088,6 +1092,7 @@
                     <input type="checkbox" class="mapping-fallback-enabled" title="启用兜底" style="width: auto; cursor: pointer; vertical-align: middle;" ${fallbackEnabledVal ? 'checked' : ''}>
                 </td>
                 <td style="padding: 6px; border: 1px solid #e2e8f0;">
+                    <small class="first-mode"></small>
                     <select class="mapping-fallback-provider" style="width: 100%; padding: 6px;">
                         <option value="">-- 无 --</option>
                         ${providers.map(p => `<option value="${p.id}" ${p.id === fallbackProviderVal ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
@@ -1103,6 +1108,7 @@
                 </td>
                 <td class="mapping-status" style="padding: 6px; border: 1px solid #e2e8f0; font-size: 11px; color: #666;"></td>
                 <td style="padding: 6px; border: 1px solid #e2e8f0; white-space: nowrap;">
+                    <button type="button" class="btn-neutral edit-routing">路由策略</button>
                     <button type="button" class="btn-neutral" style="font-size: 12px; padding: 5px 8px; margin-right: 4px; white-space: nowrap;" onclick="clearMappingFallback(this.closest('tr'))">清空兜底</button>
                     <button type="button" class="btn-danger" style="font-size: 11px; padding: 5px 8px; white-space: nowrap;" onclick="deleteMappingRow(this.closest('tr'))">删除</button>
                 </td>
@@ -1130,6 +1136,15 @@
             const fallbackModelSelect = tr.querySelector('.mapping-fallback-model');
             const imageRoute = tr.querySelector('.mapping-image-route');
             const statusCell = tr.querySelector('.mapping-status');
+            const edit = tr.querySelector('.edit-routing');
+            tr.routing = existing?.routing;
+            function refreshRoutingLabel() {
+                const count = (fallbackProviderSelect.value ? 1 : 0) + (tr.routing?.extra_fallbacks?.length || 0);
+                edit.textContent = '路由策略' + (count ? ' · ' + count : '');
+                const firstMode = tr.routing?.first_disabled ? '已禁用' : tr.routing?.first_text_only ? '仅文本' : '';
+                tr.querySelector('.first-mode').textContent = firstMode ? '备用 1 · ' + firstMode : '';
+            }
+            refreshRoutingLabel();
 
             // 兜底开关关闭时禁用兜底两列（保留已填值，方便下次勾选）
             function syncFallbackEnabledUI() {
@@ -1145,7 +1160,8 @@
             tr.addEventListener('mouseenter', () => { tr.style.background = ''; });
 
             function showStatus(text, color) {
-                statusCell.innerHTML = `<span style="color: ${color};">${text}</span>`;
+                statusCell.style.color = color;
+                statusCell.textContent = text;
             }
 
             // A fast change to the image route must follow the provider/model save.
@@ -1162,6 +1178,7 @@
                 const userModel = userModelInput.value.trim();
                 const providerId = providerSelect.value;
                 const providerModel = modelSelect.value;
+                refreshRoutingLabel();
                 const fallbackEnabled = fallbackEnabledInput.checked;
                 const fallbackProviderId = fallbackProviderSelect.value;
                 const fallbackProviderModel = fallbackModelSelect.value;
@@ -1190,6 +1207,7 @@
                     fallback_on_image: fallbackEnabled && imageRoute.checked,
                     fallback_provider_id: fallbackProviderId,
                     fallback_provider_model: fallbackProviderModel,
+                    routing: tr.routing,
                 };
 
                 try {
@@ -1202,8 +1220,9 @@
                         });
                         if (res.ok) {
                             showStatus('✓ 已保存', '#38a169');
-                            syncLocalMapping(keyId, tr.dataset.id, userModel, providerId, providerModel, fallbackEnabled, fallbackProviderId, fallbackProviderModel, payload.fallback_on_image);
+                            syncLocalMapping(keyId, tr.dataset.id, payload);
                             setTimeout(() => { if (statusCell.textContent.includes('已保存')) showStatus('', '#666'); }, 1500);
+                            return true;
                         } else {
                             const err = await res.json().catch(() => ({}));
                             showStatus('✗ ' + (err.error || '保存失败'), '#c53030');
@@ -1221,6 +1240,7 @@
                             showStatus('✓ 已保存', '#38a169');
                             addLocalMapping(keyId, created);
                             setTimeout(() => { if (statusCell.textContent.includes('已保存')) showStatus('', '#666'); }, 1500);
+                            return true;
                         } else {
                             const err = await res.json().catch(() => ({}));
                             showStatus('✗ ' + (err.error || '保存失败'), '#c53030');
@@ -1268,6 +1288,38 @@
                 autoSave();
             });
 
+            edit.onclick = async () => {
+                await tr._waitForSave();
+                if (!userModelInput.value.trim() || !providerSelect.value || !modelSelect.value) {
+                    showStatus('请先填好主目标', '#c53030');
+                    return;
+                }
+                const routing = tr.routing || {};
+                const first = {provider_id: fallbackProviderSelect.value, model: fallbackModelSelect.value,
+                    disabled: routing.first_disabled, text_only: routing.first_text_only};
+                const enabled = fallbackEnabledInput.checked, direct = imageRoute.checked;
+                const before = tr.routing;
+                const apply = (on, image, target, policy) => {
+                    tr.routing = policy;
+                    fallbackEnabledInput.checked = on;
+                    imageRoute.checked = image;
+                    fallbackProviderSelect.value = target.provider_id || '';
+                    fallbackModelSelect.innerHTML = renderProviderModelOptions(target.provider_id, target.model, '-- 选择 --');
+                    syncFallbackEnabledUI();
+                    refreshRoutingLabel();
+                };
+                const targets = (first.provider_id || first.model ? [{...first}] : []).concat((routing.extra_fallbacks || []).map(t => ({...t})));
+                openRoutingEditor({
+                    name: userModelInput.value.trim() + ' → ' + modelSelect.value,
+                    enabled, direct, targets, routing,
+                    save: async (...values) => {
+                        apply(...values);
+                        if (await autoSave()) return '';
+                        apply(enabled, direct, first, before);
+                        return statusCell.textContent || '保存失败';
+                    }
+                });
+            };
             tr._autoSave = autoSave;
             tbody.appendChild(tr);
 
@@ -1287,6 +1339,7 @@
             const imageRoute = tr.querySelector('.mapping-image-route');
             imageRoute.checked = false;
             imageRoute.disabled = true;
+            if (tr.routing) tr.routing = {...tr.routing, first_text_only: false, first_disabled: false, extra_fallbacks: []};
             providerSel.value = '';
             modelSel.innerHTML = renderProviderModelOptions('', '', '-- 选择 --');
             providerSel.disabled = true;
@@ -1296,19 +1349,10 @@
 
         // syncLocalMapping 把当前会话内的 serverKeys 对应 mapping 同步成最新值，
         // 避免关闭弹窗再打开、或马上点"测试"时仍读到旧数据。
-        function syncLocalMapping(keyId, mappingID, userModel, providerID, providerModel, fallbackEnabled, fallbackProviderID, fallbackProviderModel, fallbackOnImage) {
+        function syncLocalMapping(keyId, mappingID, payload) {
             const k = serverKeys.find(x => x.id === keyId);
-            if (!k) return;
-            const m = (k.mappings || []).find(x => x.id === mappingID);
-            if (m) {
-                m.user_model = userModel;
-                m.provider_id = providerID;
-                m.provider_model = providerModel;
-                m.fallback_enabled = !!fallbackEnabled;
-                m.fallback_on_image = !!fallbackOnImage;
-                m.fallback_provider_id = fallbackProviderID || '';
-                m.fallback_provider_model = fallbackProviderModel || '';
-            }
+            const m = k?.mappings?.find(x => x.id === mappingID);
+            if (m) Object.assign(m, payload);
             populateTestModelDropdown();
         }
 
@@ -1360,11 +1404,13 @@
             const p = providers.find(x => x.id === providerId);
             if (!p) return `<option value="">${noProviderText}</option>`;
             const models = (p.model || '').split(';').map(s => s.trim()).filter(s => s);
+            // Existing routes may use a model no longer in the provider's advertised list.
+            if (selected && !models.includes(selected)) models.push(selected);
             if (models.length === 0) return '<option value="">-- 该服务商无模型 --</option>';
             // 必须保留空占位：否则第一个模型会被浏览器默认选中，
             // 用户再点同一个模型不会触发 change，自动填充就失效。
             return '<option value="">-- 选择模型 --</option>' +
-                models.map(m => `<option value="${m}" ${m === selected ? 'selected' : ''}>${m}</option>`).join('');
+                models.map(m => `<option value="${escapeHtml(m)}" ${m === selected ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('');
         }
 
         function populateTestModelDropdown() {
@@ -1825,8 +1871,15 @@
                         <button class="btn-primary" onclick="editProvider('${p.id}')">编辑</button>
                         <button class="btn-danger" onclick="deleteProvider('${p.id}')">删除</button>
                     </div>
+                    <div class="provider-health">
+                        <span data-health-id="${escapeHtml(p.id)}">读取健康状态…</span>
+                        <button class="btn-neutral" type="button" data-id="${escapeHtml(p.id)}" onclick="checkAddress(this)"
+                            title="按已保存的 API 格式向对话接口发送空 JSON，不带密钥。验证模型请使用编辑中的「测试模型」。">检测地址</button>
+                        <span role="status"></span>
+                    </div>
                 </div>
             `).join('');
+            refreshHealth();
         }
 
         async function toggleProviderActive(id) {

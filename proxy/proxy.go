@@ -215,11 +215,22 @@ func sendWithRetry(req *http.Request, bodyBytes []byte, maxRetries int, state *p
 			state.requestSize = int64(len(payload))
 		}
 
-		resp, err := upstreamClient.Do(req)
+		if state != nil && state.run != nil {
+			state.run.step(state.provider, state.providerModel, attempt, "network")
+		}
+		resp, err := sendUpstream(req, state)
 		if state != nil {
 			status := 0
 			if resp != nil {
 				status = resp.StatusCode
+			}
+			if state.run != nil {
+				state.run.steps[state.run.current].Status = status
+				if err != nil {
+					state.note(errorReason(err))
+				} else {
+					state.note(fmt.Sprintf("http_%d", status))
+				}
 			}
 			logger.Info("upstream request_id=%s target=%s model=%s attempt=%d bytes=%d status=%d", req.Header.Get("X-Request-Id"), state.provider.ID, state.providerModel, attempt, len(payload), status)
 		}
@@ -254,6 +265,9 @@ func sendWithRetry(req *http.Request, bodyBytes []byte, maxRetries int, state *p
 		if int64(len(respBody)) > limit {
 			return nil, attempt, errors.New("upstream response exceeds configured size")
 		}
+		if resp.StatusCode >= 400 {
+			state.noteUsage(respBody)
+		}
 		// 参数兼容重试：部分 OpenAI 系模型（如 gpt-6）在 Anthropic 兼容层下仍拒收
 		// max_tokens，要求改用 max_completion_tokens；而 Anthropic 协议客户端固定发送
 		// max_tokens，原样透传会被上游 400。检测到该错误后把参数改名重试一次。
@@ -262,6 +276,7 @@ func sendWithRetry(req *http.Request, bodyBytes []byte, maxRetries int, state *p
 				bodyBytes = patched
 				req.ContentLength = int64(len(patched))
 				compatMaxTokensTried = true
+				state.note("fix_max_tokens")
 				logger.Info("⚠️ 上游不支持 max_tokens，已改用 max_completion_tokens 重试 (尝试 %d/%d)", attempt, maxRetries)
 				continue
 			}
@@ -273,6 +288,7 @@ func sendWithRetry(req *http.Request, bodyBytes []byte, maxRetries int, state *p
 				bodyBytes = patched
 				req.ContentLength = int64(len(patched))
 				compatCompletionTokensTried = true
+				state.note("fix_completion_tokens")
 				logger.Info("⚠️ 上游不支持 max_completion_tokens，已降级为 max_tokens 重试 (尝试 %d/%d)", attempt, maxRetries)
 				continue
 			}
@@ -285,6 +301,7 @@ func sendWithRetry(req *http.Request, bodyBytes []byte, maxRetries int, state *p
 				bodyBytes = patched
 				req.ContentLength = int64(len(patched))
 				compatReasoningToolsTried = true
+				state.note("fix_reasoning")
 				logger.Info("⚠️ 上游不支持 function tools + reasoning_effort，已关闭 reasoning 重试 (尝试 %d/%d)", attempt, maxRetries)
 				continue
 			}
@@ -298,6 +315,7 @@ func sendWithRetry(req *http.Request, bodyBytes []byte, maxRetries int, state *p
 				bodyBytes = patched
 				req.ContentLength = int64(len(patched))
 				compatThinkingHistoryTried = true
+				state.note("fix_history")
 				logger.Info("上游要求缺失的历史 thinking，保留推理模式并引用完整工具历史重试 (尝试 %d/%d)", attempt, maxRetries)
 				continue
 			}
@@ -331,6 +349,7 @@ func sendWithRetry(req *http.Request, bodyBytes []byte, maxRetries int, state *p
 
 		// 如果需要重试且还有重试次数
 		if shouldRetry && attempt < maxRetries {
+			state.note(fmt.Sprintf("http_%d", resp.StatusCode))
 			logger.Info("⚠️ 检测到需重试错误 (尝试 %d/%d)：status=%d, type=overloaded_error，准备重试...", attempt, maxRetries, resp.StatusCode)
 			if e := retryDelay(req.Context(), attempt); e != nil {
 				return nil, attempt, e
@@ -542,28 +561,9 @@ func isFallbackStatus(status int) bool {
 	return false
 }
 
-// resolveFallbackTarget 解析映射里配置的兜底目标。
-// 未勾选启用、未配置、provider 不存在/已停用、或与主目标完全相同时返回 ok=false。
-func resolveFallbackTarget(mapping *config.ModelMapping) (*config.Provider, string, bool) {
-	if mapping == nil || !mapping.FallbackEnabled {
-		return nil, "", false
-	}
-	if mapping.FallbackProviderID == "" || mapping.FallbackProviderModel == "" {
-		return nil, "", false
-	}
-	if mapping.FallbackProviderID == mapping.ProviderID &&
-		mapping.FallbackProviderModel == mapping.ProviderModel {
-		return nil, "", false
-	}
-	provider := config.GetConfig().GetProviderByID(mapping.FallbackProviderID)
-	if provider == nil || !provider.IsActive {
-		return nil, "", false
-	}
-	return provider, mapping.FallbackProviderModel, true
-}
-
 // proxyAttempt 表示一次向某个 provider/model 的转发结果。
 type proxyAttempt struct {
+	run                                  *routeRun
 	stream, imageRejected, embeddedError bool
 	resp                                 *http.Response
 	provider                             *config.Provider
@@ -574,8 +574,8 @@ type proxyAttempt struct {
 	err                                  error
 }
 
-// doProxyAttempt 构建并发送一次上游请求（内部仍保留原有 3 次重试机制）。
-func doProxyAttempt(c *gin.Context, originalBody []byte, provider *config.Provider, providerModel string, isIncomingOpenAIFormat bool, requestID string) proxyAttempt {
+// doProxyAttempt 构建并发送一次上游请求（各目标共享总次数和时长预算）。
+func doProxyAttempt(c *gin.Context, originalBody []byte, provider *config.Provider, providerModel string, isIncomingOpenAIFormat bool, requestID string, runs ...*routeRun) proxyAttempt {
 	attempt := proxyAttempt{provider: provider, providerModel: providerModel}
 
 	req, bodyForRetry, modifiedRequestBody, err := buildUpstreamRequest(c, originalBody, provider, providerModel, isIncomingOpenAIFormat, requestID)
@@ -588,7 +588,14 @@ func doProxyAttempt(c *gin.Context, originalBody []byte, provider *config.Provid
 
 	in, _ := c.Value("gateway.input").(*gatewayInput)
 	attempt.stream = in != nil && in.stream
-	resp, finalAttempt, err := sendWithRetry(req, bodyForRetry, 3, &attempt)
+	maxAttempts := 3
+	if len(runs) > 0 {
+		run := runs[0]
+		attempt.run = run
+		req = req.WithContext(run.ctx)
+		maxAttempts = min(run.policy.MaxAttempts, run.limit-run.sent)
+	}
+	resp, finalAttempt, err := sendWithRetry(req, bodyForRetry, maxAttempts, &attempt)
 	attempt.resp = resp
 	attempt.err = err
 	inspectAttempt(&attempt, in != nil && in.images > 0)
@@ -681,87 +688,29 @@ func proxyHandler(c *gin.Context) {
 	}
 
 	clientIP := c.ClientIP()
-	fallbackProvider, fallbackModel, hasFallback := resolveFallbackTarget(mapping)
-	fallbackAvailable := func() bool {
-		if !hasFallback || !endpointSupported(path, fallbackProvider) || providerRateLimitBreaker.isOpen(fallbackProvider.ID) {
-			return false
-		}
-		blocked, _ := quotaBlocked(fallbackProvider)
-		return !blocked
-	}
-	blocked, info := quotaBlocked(provider)
-	imageDirect := mapping.FallbackEnabled && mapping.FallbackOnImage && in.images > 0 && path != "/v1/messages/count_tokens"
-	reason := ""
-	switch {
-	case imageDirect:
-		if !fallbackAvailable() {
-			c.JSON(503, gin.H{"error": "configured image fallback unavailable"})
-			return
-		}
-		reason = "image_route"
-	case blocked:
-		if !fallbackAvailable() {
-			windowName := "区间"
-			if info.Window == "weekly" {
-				windowName = "本周"
-			}
-			c.JSON(403, gin.H{"error": fmt.Sprintf("上游账户额度不足(%s窗口已用 %.1f%%)，将于 %s 后重置", windowName, info.UsedPercent, info.ResetInHuman), "window": info.Window, "used_percent": info.UsedPercent, "reset_in_sec": info.ResetInSec})
-			return
-		}
-		reason = "quota"
-	case providerRateLimitBreaker.isOpen(provider.ID) && fallbackAvailable():
-		reason = "cooldown"
-	}
-	var attempt proxyAttempt
-	retries := 0
-	if reason == "" {
-		attempt = doProxyAttempt(c, bodyBytes, provider, providerModel, isIncomingOpenAIFormat, requestID)
-		if attempt.resp != nil && attempt.resp.StatusCode == 429 {
-			providerRateLimitBreaker.recordPrimary429(provider.ID)
-		} else if attempt.resp != nil {
-			providerRateLimitBreaker.recordNon429(provider.ID)
-		}
-		// The primary request may have taken long enough for the fallback
-		// account's quota or cooldown to change.
-		if (attempt.err != nil || attempt.imageRejected || (!attempt.embeddedError && isFallbackStatus(attempt.resp.StatusCode))) && fallbackAvailable() {
-			reason = attemptReason(attempt)
-			retries = attempt.retryCount
-			if attempt.resp != nil {
-				attempt.resp.Body.Close()
-			}
-		}
-	}
-	if reason != "" {
-		if c.Request.Context().Err() != nil {
-			return
-		}
-		logger.Info("fallback request_id=%s reason=%s images=%d target=%s model=%s", requestID, reason, in.images, fallbackProvider.ID, fallbackModel)
-		attempt = doProxyAttempt(c, bodyBytes, fallbackProvider, fallbackModel, isIncomingOpenAIFormat, requestID)
-		attempt.retryCount += retries
-	}
-	if attempt.err != nil {
-		if c.Request.Context().Err() != nil {
-			return
-		}
-		if errors.Is(attempt.err, errImageConversion) || errors.Is(attempt.err, errEndpoint) {
-			c.JSON(400, gin.H{"error": attempt.err.Error()})
-			return
-		}
-		logger.Error("proxy failed request_id=%s err=%v", requestID, attempt.err)
-		c.JSON(502, gin.H{"error": "Failed to proxy request after retries"})
+	run, cancel := newRun(c.Request.Context(), mapping, startTime, in.images)
+	defer cancel()
+	attempt := run.execute(c, bodyBytes, provider, mapping, isIncomingOpenAIFormat, requestID)
+	if attempt.err != nil || attempt.resp == nil {
+		run.fail(c, attempt, requestID, keyID, userModel)
 		return
 	}
+	defer func() {
+		if run.probe != nil {
+			run.probe.finish("canceled")
+		}
+	}()
 	// Release the parsed conversation before a long response.
 	c.Set("gateway.input", nil)
 	resp := attempt.resp
 	defer resp.Body.Close()
-	logger.Info("route request_id=%s images=%d fallback=%t reason=%s status=%d", requestID, in.images, reason != "", reason, resp.StatusCode)
+	logger.Info("route request_id=%s images=%d attempts=%d retries=%d status=%d", requestID, in.images, run.sent, run.retries, resp.StatusCode)
 	// 兜底生效时，后续响应处理与历史统计使用实际生效的 provider/model。
 	provider = attempt.provider
 	providerModel = attempt.providerModel
 	actualModel := providerModel
 	modifiedRequestBody := attempt.modifiedRequestBody
-	retryCount := attempt.retryCount
+	retryCount := run.retries
 
 	logger.Info("📥 收到目标服务器响应 - Status: %d, Content-Type: %s, Content-Encoding: %s",
 		resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"))
@@ -782,16 +731,16 @@ func proxyHandler(c *gin.Context) {
 	// 避免转换器把错误体当成事件流吞掉。
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	if resp.StatusCode < 400 && (strings.Contains(contentType, "text/event-stream") || isStream && !strings.Contains(contentType, "json")) {
-		handleStreamResponse(c, resp, provider, requestID, startTime, c.Request.Method, c.Request.URL.Path, modifiedRequestBody, c.Request.Header, attempt.requestSize, actualModel, userModel, keyID, clientIP, isIncomingOpenAIFormat, retryCount, reservation)
+		handleStreamResponse(c, resp, provider, requestID, startTime, c.Request.Method, c.Request.URL.Path, modifiedRequestBody, c.Request.Header, attempt.requestSize, actualModel, userModel, keyID, clientIP, isIncomingOpenAIFormat, retryCount, reservation, run)
 		return
 	}
 
 	// 处理非流式响应
-	handleNonStreamResponse(c, resp, provider, requestID, startTime, c.Request.Method, c.Request.URL.Path, modifiedRequestBody, c.Request.Header, attempt.requestSize, actualModel, userModel, keyID, clientIP, isIncomingOpenAIFormat, retryCount, reservation)
+	handleNonStreamResponse(c, resp, provider, requestID, startTime, c.Request.Method, c.Request.URL.Path, modifiedRequestBody, c.Request.Header, attempt.requestSize, actualModel, userModel, keyID, clientIP, isIncomingOpenAIFormat, retryCount, reservation, run)
 }
 
 // handleStreamResponse 处理流式响应（SSE）
-func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.Provider, requestID string, startTime time.Time, method, path, requestBody string, requestHeaders http.Header, requestSize int64, actualModel, userModel string, keyID, clientIP string, isIncomingOpenAIFormat bool, retryCount int, reservation *stats.KeyReservation) {
+func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.Provider, requestID string, startTime time.Time, method, path, requestBody string, requestHeaders http.Header, requestSize int64, actualModel, userModel string, keyID, clientIP string, isIncomingOpenAIFormat bool, retryCount int, reservation *stats.KeyReservation, run *routeRun) {
 	var firstTokenTime time.Time
 
 	c.Status(resp.StatusCode)
@@ -931,6 +880,9 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 		status = http.StatusBadGateway
 	case scanner.Err() != nil || !completed:
 		status = http.StatusBadGateway
+		if isTimeout(scanner.Err()) || isTimeout(run.ctx.Err()) {
+			status = http.StatusGatewayTimeout
+		}
 		logger.Error("incomplete upstream stream request_id=%s err=%v", requestID, scanner.Err())
 		if !c.Writer.Written() {
 			c.Status(status)
@@ -1003,13 +955,14 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 		CacheWriteTokens: cacheWriteTokens,
 		TotalTokens:      inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
 		RetryCount:       retryCount,
+		Route:            run.complete(status, responseSize > 0, inputTokens+outputTokens+cacheReadTokens+cacheWriteTokens),
 	})
 }
 
 // openResponseBody wraps decoders without reading the stream to EOF.
 func openResponseBody(resp *http.Response) error {
 	original := resp.Body
-	reader := &idleReader{ReadCloser: original}
+	reader := original
 	encoding := strings.ToLower(resp.Header.Get("Content-Encoding"))
 	var decoded io.ReadCloser
 	var err error
@@ -1036,19 +989,11 @@ func openResponseBody(resp *http.Response) error {
 	return nil
 }
 
-type idleReader struct{ io.ReadCloser }
-
-func (r *idleReader) Read(p []byte) (int, error) {
-	timer := time.AfterFunc(3*time.Minute, func() { r.Close() })
-	defer timer.Stop()
-	return r.ReadCloser.Read(p)
-}
-
 type closeBoth struct{ decoder, body io.Closer }
 
 func (c closeBoth) Close() error { return errors.Join(c.decoder.Close(), c.body.Close()) }
 
-func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *config.Provider, requestID string, startTime time.Time, method, path, requestBody string, requestHeaders http.Header, requestSize int64, actualModel, userModel string, keyID, clientIP string, isIncomingOpenAIFormat bool, retryCount int, reservation *stats.KeyReservation) {
+func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *config.Provider, requestID string, startTime time.Time, method, path, requestBody string, requestHeaders http.Header, requestSize int64, actualModel, userModel string, keyID, clientIP string, isIncomingOpenAIFormat bool, retryCount int, reservation *stats.KeyReservation, run *routeRun) {
 	buffer, ok := resp.Body.(*responseBuffer)
 	if !ok {
 		c.JSON(502, gin.H{"error": "unexpected response type"})
@@ -1083,7 +1028,7 @@ func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *conf
 		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, duration, 0, clientIP)
 
 	// Save to history
-	history.AddRecord(history.RequestRecord{
+	record := history.RequestRecord{
 		ID:               requestID,
 		Timestamp:        startTime,
 		Method:           method,
@@ -1107,7 +1052,7 @@ func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *conf
 		CacheWriteTokens: cacheWriteTokens,
 		TotalTokens:      inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
 		RetryCount:       retryCount,
-	})
+	}
 
 	// 如果请求格式与提供商格式不匹配，需要转换响应格式
 	needsConversion := provider.IsOpenAIFormat != isIncomingOpenAIFormat
@@ -1137,4 +1082,6 @@ func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *conf
 
 	// 原封不动透传响应体，不做任何格式化处理
 	c.Data(resp.StatusCode, resp.Header.Get("Content-Type"), respBody)
+	record.Route = run.complete(resp.StatusCode, c.Writer.Size() > 0, record.TotalTokens)
+	history.AddRecord(record)
 }

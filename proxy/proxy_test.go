@@ -814,33 +814,32 @@ func TestRateLimitBreaker_ThresholdAndCooldown(t *testing.T) {
 	if b.isOpen("p1") {
 		t.Fatal("initial state should be closed")
 	}
-	b.recordPrimary429("p1")
-	b.recordPrimary429("p1")
+	b.acquire("p1", false).finish("http_429")
+	b.acquire("p1", false).finish("http_429")
 	if b.isOpen("p1") {
 		t.Fatal("should not open after 2 consecutive 429")
 	}
 
 	// 非 429 打断连续计数
-	b.recordNon429("p1")
-	b.recordPrimary429("p1")
-	b.recordPrimary429("p1")
+	b.acquire("p1", false).finish("success")
+	b.acquire("p1", false).finish("http_429")
+	b.acquire("p1", false).finish("http_429")
 	if b.isOpen("p1") {
 		t.Fatal("counter should reset after non-429")
 	}
 
-	if !b.recordPrimary429("p1") {
-		t.Fatal("third consecutive 429 should open the breaker")
-	}
+	b.acquire("p1", false).finish("http_429")
 	if !b.isOpen("p1") {
 		t.Fatal("breaker should be open")
 	}
 
-	// 冷却结束自动恢复，重新累计
+	// 冷却结束允许一次探测，成功后重新累计
 	now = now.Add(rateLimitBreakerCooldown + time.Second)
 	if b.isOpen("p1") {
-		t.Fatal("breaker should auto-close after cooldown")
+		t.Fatal("breaker should allow a probe after cooldown")
 	}
-	b.recordPrimary429("p1")
+	b.acquire("p1", false).finish("success")
+	b.acquire("p1", false).finish("http_429")
 	if b.isOpen("p1") {
 		t.Fatal("counter must restart from zero after cooldown")
 	}

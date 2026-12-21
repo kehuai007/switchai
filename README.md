@@ -13,7 +13,7 @@
 
 ### 服务器密钥 & 限额
 - 🔑 **多服务器密钥**：每个密钥拥有自己的备注、启用开关、限额
-- 🚦 **四维限额**：每日请求次数、总请求次数、每日费用、总费用（任一超额返回 403）
+- 🚦 **请求次数限额** 可按密钥设置每天和累计请求次数，任一超额返回 403。目前没有按费用拦截的功能。
 - 🌐 **多端登录**：每个设备独立 session token，单端登出不影响其他设备
 
 ### 配额监控 (MiniMax Token Plan)
@@ -22,7 +22,7 @@
 - 🔁 **懒重置**：窗口 EndTime 过期后视为已重置，不再拦截
 
 ### 统计 & 历史
-- 📈 **Token 统计**：实时累计输入 / 输出 / 总 Tokens + 费用
+- 📈 **Token 统计** 按模型、客户端和版本查看请求数、输入、输出、缓存及总 Token
 - 📉 **今日统计折线图**：每个密钥 5h / hour / 7d 多桶时间序列，多 Y 轴渲染（ECharts）
 - 📜 **请求历史**：最近 1000 条记录入库 SQLite，毫秒级时间戳，详情查看 + JSON 格式化
 - ⚡ **WebSocket 实时推送**：`/api/ws`（统计）、`/api/ws/history`（历史）、`/api/ws/config`（配置变更广播）三路推送
@@ -178,12 +178,30 @@ sudo ./switchai-linux-amd64 -uninstall
 - **提供商卡片**：显示名称、BaseURL、激活开关、模型清单、测试连接、删除
 - **模型映射**：每个服务器密钥下可声明 `user_model → provider_model` 映射（客户端用 `user_model` 调用，网关替换为 `provider_model` 转发）
 - **配额卡片**：MiniMax 提供商自动展示 5h 区间 / 7d 本周两个横向进度条 + 重置时间，可启用「额度不足时拦截」开关
-- **密钥今日统计**：点开每个密钥的「今日统计」按钮，按 5h / 1h / 7d 桶渲染请求数 / 花费 / 总 Tokens 折线图
+- **密钥今日统计**：点开每个密钥的「今日统计」按钮，按 5h / 1h / 7d 桶渲染请求数 / 总 Tokens 折线图
 
 ### 连接测试与转发超时
 
-- 提供商和服务器密钥的「测试连接」每次 HTTP 请求最多等待 5 分钟，含读取响应正文的时间。
-- 网关每次向上游发完请求后，最多等待 30 分钟接收响应头。收到响应头后，网关不限制流式输出的总时长。客户端或中间代理仍可能提前断开。
+- 供应商卡片上的「检测地址」根据已保存的 API 格式发送一次 POST。OpenAI 使用 `/v1/chat/completions`，Anthropic 使用 `/v1/messages` 并带上 `anthropic-version: 2023-06-01`。保留桥接路径前缀，已有 `/v1` 时不会重复添加。
+- 检测只发送空 JSON `{}`，不带密钥、模型、提示词、查询参数或登录信息，最多等待 5 秒，不跟随重定向，不改变健康统计。HTTP 401 / 403 可能表示需要认证，400 / 422 可能是空请求触发了参数校验。404 时请核对路径和协议。即使返回 200，也要通过「编辑 → 测试模型」验证真实调用。模型和密钥测试单次 HTTP 请求最多等待 5 分钟。
+- 网关默认每个目标最多尝试 3 次，保留原有网络错误、过载和参数兼容重试。每次向上游发完请求后最多等待 30 分钟接收响应头，单次读取最多空闲 180 秒，默认不限制整次请求时长。客户端或中间代理仍可能提前断开。
+- 在「编辑服务器密钥 → 模型映射 → 路由策略」中可为单条映射设置预算。尝试次数含首次发送，跳过的候选不计次。总时长覆盖重试等待、切换和响应读取。填 0 或留空沿用默认。
+
+| 可选 `routing` 字段 | 范围 | 默认行为 |
+| --- | --- | --- |
+| `max_attempts` | 1–6 次 | 每个目标最多 3 次 |
+| `total_attempts` | 1–24 次 | 目标数乘以单目标上限，最多 24 次 |
+| `header_seconds` | 1–86400 秒 | 默认等待响应头 1800 秒。自定义值从发起该次上游请求开始计时，包含连接及上传 |
+| `first_byte_seconds` | 1–86400 秒 | 收到响应头后等待流式首字节，默认跟随读取空闲值 |
+| `idle_seconds` | 1–86400 秒 | 单次读取空闲 180 秒 |
+| `non_stream_seconds` | 1–86400 秒 | 单次非流式请求不限总时长 |
+| `total_seconds` | 1–86400 秒 | 整条队列不限总时长 |
+
+### 供应商健康与恢复
+
+供应商卡片每 5 秒更新。每个目标完成内部重试后计一次结果，成功率取最近最多 50 个成功或故障样本。连续 3 次限流，或连续 3 次网络、超时及服务故障会冷却 60 秒。冷却结束后仅允许一个真实请求探测，成功恢复，故障则重新冷却。手动检测、请求参数错误、拒图和客户端取消不作为供应商故障。健康状态保存在进程内，服务重启后重新积累。
+
+有可用备用时跳过冷却目标。没有可行备用时仍允许使用主目标，维持原单目标映射的可用性。半开探测仍然互斥。限流后优先尝试独立供应商，模型明确拒图时可改用同一供应商下的视觉模型。
 
 ### 请求历史功能
 
@@ -192,6 +210,7 @@ sudo ./switchai-linux-amd64 -uninstall
 - **客户端与版本号** 在桌面列表和手机卡片上直接显示。可单独筛选或与模型、供应商、密钥等条件组合筛选。选择客户端后，版本下拉框会列出该客户端在最近 1,000 条记录中出现过的版本。
 - **识别范围** 以网关实际收到的 `User-Agent` 等字段为准。转发服务可能改写这些字段。客户端无法识别或缺少版本号时，可以选「未识别客户端」或「未提供版本」。列表和实时推送不含完整请求头。
 - **详情查看** 点击「详情」可查看筛选后的请求头、对话内容、流式响应和用量。
+- **转发轨迹** 列表中的「重试 / 切换」分别统计同一目标再次发送、改投其他目标。按拒图后切换、含图直达、配额不足、限流、超时或取消等筛选。详情显示每次发送与跳过、模型、协议、图片块数、响应状态、耗时和输出情况。失败上游明确返回的 Token 只记在对应步骤里，重试和切换不会多计客户请求。旧记录显示「未记录」。
 - **JSON 格式化**：一键格式化 JSON 请求 / 响应体
 
 ## 模型路由与 `/v1/models`
@@ -226,7 +245,7 @@ SwitchAI 在 `user_model` 与 `provider_model` 之间建立解耦：
 
 ### 图片与兜底模型
 
-在「编辑服务器密钥 → 模型映射」中勾选「兜底」，选择已确认可处理图片的备用服务商和模型。主备可以共用服务商，但模型和服务商不能同时相同。
+在「编辑服务器密钥 → 模型映射」中勾选「兜底」，选择已确认可处理图片的备用服务商和模型。「路由策略」可按顺序配置最多 8 个备用目标，支持上移、下移、禁用、移除和标记「仅文本」。同一供应商可选多个不同模型。所有尝试都从原始请求重建，跳过已禁用、不可用、额度不足或协议不兼容的目标。含图请求跳过标为「仅文本」的备用目标，绝不靠删除图片来继续。
 
 - **主模型只能处理文字**时，建议同时勾选「含图直达兜底」。当前消息、历史消息或工具结果含图时，网关直接把请求交给备用模型。纯文字请求沿用原路由。原有映射默认关闭此选项。
 - **主模型通常能看图**时，单独启用「兜底」即可。网关会识别含图请求的明确拒图错误，包括 HTTP 400、422、200 响应中的错误对象以及流开始时的错误事件。正常回复中的“看不到图片”不会触发第二次调用。流已开始输出后不会重放。
@@ -301,6 +320,8 @@ Authorization: Bearer <provider.APIKey>
 - `PUT    /api/providers/:id` - 更新 provider（API Key 为空则保留原值）
 - `DELETE /api/providers/:id` - 删除（存在映射时返回 409）
 - `POST   /api/providers/:id/activate` - 切换激活状态
+- `GET    /api/providers/health` - 按供应商 ID 返回健康、冷却、近期成功率样本和上一次切换
+- `POST   /api/providers/:id/reachability` - 按供应商协议检测对话接口，返回实际路径、是否收到响应、HTTP 状态和耗时
 - `POST   /api/providers/:id/test` - 用选定模型 + 格式测试连通
 - `POST   /api/providers/fetch-models` - 用 `{base_url, api_key, is_openai_format}` 拉取 `/v1/models`
 - `POST   /api/providers/:id/fetch-models` - 编辑弹窗中拉取（用已存 provider 凭证）
@@ -324,13 +345,34 @@ Authorization: Bearer <provider.APIKey>
 - `PUT    /api/server-keys/:id/mappings/:mapping_id` - 更新
 - `DELETE /api/server-keys/:id/mappings/:mapping_id` - 删除
 
+原有 `fallback_enabled` 控制整个队列，`fallback_on_image` 控制含图直达。`fallback_provider_id`、`fallback_provider_model` 仍指定第一个备用目标。`routing.first_disabled` 和 `routing.first_text_only` 分别控制它的禁用和仅文本状态。其余目标按 `routing.extra_fallbacks` 数组顺序尝试。下方示例为映射字段片段，需替换成实际的供应商 ID 和模型。
+
+```json
+{
+  "fallback_enabled": true,
+  "fallback_on_image": false,
+  "fallback_provider_id": "provider-b",
+  "fallback_provider_model": "text-model",
+  "routing": {
+    "first_text_only": true,
+    "extra_fallbacks": [
+      {"provider_id": "provider-c", "model": "vision-model", "disabled": false, "text_only": false}
+    ],
+    "max_attempts": 2,
+    "total_attempts": 5
+  }
+}
+```
+
+旧映射升级后主备与开关不变。旧客户端 PUT 省略 `routing` 时保留已保存的策略，传 `"routing": {}` 恢复默认并移除额外目标。回退到单备用时先确认表格里的第一个备用适合图片，再清空扩展策略。旧程序只读取第一备用且无法识别「禁用」及「仅文本」。回退程序无需覆盖用量数据库。
+
 ### 统计 & 历史
 
 - `GET    /api/stats` - 当前全局摘要
 - `GET    /api/stats/daily` - 今日 + 历史每日摘要
 - `POST   /api/stats/reset` - 重置所有统计
 - `POST   /api/stats/reset/:provider_id` - 重置指定 provider 统计
-- `GET    /api/history?page=1&page_size=20` - 分页历史。可用 `client` 和 `client_version` 精确匹配，值为 `__unknown__` 时匹配缺失值。
+- `GET    /api/history?page=1&page_size=20` - 分页历史。可用 `client` 和 `client_version` 精确匹配，值为 `__unknown__` 时匹配缺失值。`route` 可选 `switched`、`retried`、`image_switched`、`image_route`、`http_429`、`quota`、`timeout`、`canceled`、`failed` 等。
 - `GET    /api/history-filter-options` - 提供当前客户端、版本号及对应关系（`clients`、`client_versions`、`versions_by_client`）。
 - `GET    /api/history/:id` - 单条历史详情
 
@@ -357,7 +399,7 @@ switchai/
 ├── config/                  # SQLite 配置层（Provider / ServerKey / ModelMapping / TOTP / Session / Quota）
 ├── quota/                   # MiniMax Token Plan 配额轮询 + 拦截决策
 ├── proxy/                   # /v1/* 代理 + 格式转换 + 重试 + 解压
-├── stats/                   # Token / 费用 / 限额统计
+├── stats/                   # Token / 请求次数 / 限额统计
 ├── history/                 # 请求 / 响应历史（SQLite + WebSocket 推送）
 ├── logger/                  # 日志轮转（info / error 双通道）
 ├── service/                 # Windows sc / Linux systemd 服务安装
@@ -391,7 +433,7 @@ switchai/
 
 1. **多账号 / 多上游管理**：在一个本地端点下管理多个 Claude / OpenAI 兼容上游，按需切换或映射不同模型
 2. **协议互通**：用 OpenAI 客户端调 Anthropic Claude，或反之
-3. **额度 / 成本控制**：为每个服务器密钥设置独立的请求次数与费用限额，订阅 MiniMax Token Plan 后可启用额度自动拦截
+3. **额度控制** 为每个服务器密钥设置独立的请求次数限额，订阅 MiniMax Token Plan 后可启用额度自动拦截
 4. **请求审计**：所有请求 / 响应落库 SQLite，方便回溯
 5. **内网代理**：用 `-skip` 模式在公司内网部署统一的 API 网关
 

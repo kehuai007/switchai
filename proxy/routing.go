@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -267,19 +266,23 @@ type streamBody struct {
 }
 
 // Peek only until the first event. Replay the exact bytes if we keep this stream.
-func firstStreamError(resp *http.Response) (bool, bool) {
+func firstStreamError(a *proxyAttempt) (bool, bool, error) {
+	resp := a.resp
 	r := bufio.NewReaderSize(resp.Body, 64<<10)
 	var prefix bytes.Buffer
 	defer func() { resp.Body = &streamBody{io.MultiReader(&prefix, r), resp.Body} }()
 	for prefix.Len() < 64<<10 {
 		line, err := r.ReadSlice('\n')
 		prefix.Write(line)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			return false, false, nil
+		}
 		if err != nil && err != io.EOF {
-			return false, false
+			return false, false, err
 		}
 		if data, ok := sseDataPayload(string(line)); ok {
 			if data == "" {
-				return false, false
+				continue
 			}
 			if strings.Contains(data, `"ping"`) {
 				var metadata struct {
@@ -289,13 +292,17 @@ func firstStreamError(resp *http.Response) (bool, bool) {
 					continue
 				}
 			}
-			return classifyError([]byte(data))
+			failed, unsupported := classifyError([]byte(data))
+			if failed {
+				a.noteUsage([]byte(data))
+			}
+			return failed, unsupported, nil
 		}
 		if err != nil {
-			return false, false
+			return false, false, err
 		}
 	}
-	return false, false
+	return false, false, nil
 }
 
 func inspectAttempt(a *proxyAttempt, hasImages bool) {
@@ -307,22 +314,25 @@ func inspectAttempt(a *proxyAttempt, hasImages bool) {
 	if body, ok := resp.Body.(*responseBuffer); ok {
 		failed, unsupported = classifyError(body.data)
 		if failed && resp.StatusCode == 200 {
+			a.noteUsage(body.data)
 			resp.StatusCode = http.StatusBadGateway
 			a.embeddedError = true
 		}
-	} else if hasImages && resp.StatusCode == 200 {
-		failed, unsupported = firstStreamError(resp)
-		a.embeddedError = failed
+	} else if resp.StatusCode == 200 {
+		if hasImages {
+			failed, unsupported, a.err = firstStreamError(a)
+			a.embeddedError = failed
+		} else {
+			// Wait for data before committing headers. A stalled first read may still fail over.
+			r := bufio.NewReader(resp.Body)
+			_, a.err = r.Peek(1)
+			resp.Body = &streamBody{r, resp.Body}
+		}
+		if a.err != nil {
+			resp.Body.Close()
+			a.resp = nil
+			return
+		}
 	}
 	a.imageRejected = hasImages && unsupported && (a.embeddedError || resp.StatusCode == 400 || resp.StatusCode == 422)
-}
-
-func attemptReason(a proxyAttempt) string {
-	if a.err != nil {
-		return "request_failed"
-	}
-	if a.imageRejected {
-		return "image_unsupported"
-	}
-	return fmt.Sprintf("http_%d", a.resp.StatusCode)
 }

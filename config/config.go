@@ -107,12 +107,13 @@ func (p *Provider) GetSupportedModels() []string {
 }
 
 type ModelMapping struct {
-	ID            string `json:"id"`
-	ServerKeyID   string `json:"server_key_id"`
-	UserModel     string `json:"user_model"`
-	ProviderID    string `json:"provider_id"`
-	ProviderModel string `json:"provider_model"`
-	// 兜底路由：主 provider/model 不可用时，本次请求改用兜底目标重试一次。
+	Routing       *RoutingPolicy `json:"routing,omitempty"`
+	ID            string         `json:"id"`
+	ServerKeyID   string         `json:"server_key_id"`
+	UserModel     string         `json:"user_model"`
+	ProviderID    string         `json:"provider_id"`
+	ProviderModel string         `json:"provider_model"`
+	// 兜底路由：保留原有首个兜底目标，后续目标和策略存入 routing_json。
 	// FallbackEnabled 是总开关：只有勾选且 provider/model 都配置时才生效；
 	// 未勾选时即使留着兜底目标也不会启用（老数据默认 false，行为与升级前一致）。
 	// 仅影响请求路由，不修改本映射。
@@ -270,6 +271,7 @@ func initDB() error {
 		fallback_on_image INTEGER NOT NULL DEFAULT 0,
 		fallback_provider_id TEXT DEFAULT '',
 		fallback_provider_model TEXT DEFAULT '',
+		routing_json TEXT,
 		created_at TEXT NOT NULL,
 		UNIQUE(server_key_id, user_model),
 		FOREIGN KEY (server_key_id) REFERENCES server_keys(id) ON DELETE CASCADE
@@ -288,6 +290,9 @@ func initDB() error {
 	db.Exec("ALTER TABLE providers ADD COLUMN quota_block_threshold INTEGER DEFAULT 99")
 	// 迁移：映射兜底字段（如果不存在）。fallback_enabled=0 表示不启用兜底，
 	// 老数据升级后默认关闭，路由行为与升级前完全一致。
+	if _, err := db.Exec("ALTER TABLE model_mappings ADD COLUMN routing_json TEXT"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
 	db.Exec("ALTER TABLE model_mappings ADD COLUMN fallback_enabled INTEGER DEFAULT 0")
 	if _, err := db.Exec("ALTER TABLE model_mappings ADD COLUMN fallback_on_image INTEGER NOT NULL DEFAULT 0"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		return err
@@ -796,7 +801,7 @@ func (c *Config) GetServerKeys() []ServerKey {
 	defer c.mu.RUnlock()
 	keys := slices.Clone(c.ServerKeys)
 	for i := range keys {
-		keys[i].Mappings = slices.Clone(keys[i].Mappings)
+		keys[i].Mappings = cloneMappings(keys[i].Mappings)
 	}
 	return keys
 }
@@ -822,7 +827,7 @@ func (c *Config) GetServerKeyByID(id string) *ServerKey {
 	for i := range c.ServerKeys {
 		if c.ServerKeys[i].ID == id {
 			k := c.ServerKeys[i]
-			k.Mappings = slices.Clone(k.Mappings)
+			k.Mappings = cloneMappings(k.Mappings)
 			return &k
 		}
 	}
@@ -1025,7 +1030,7 @@ func (c *Config) LoadMappingsForKey(keyID string) []ModelMapping {
 
 // loadMappingsForKeyNoLock 是 LoadMappingsForKey 的无锁实现，调用前需持有 c.mu 读或写锁。
 func (c *Config) loadMappingsForKeyNoLock(keyID string) []ModelMapping {
-	rows, err := db.Query("SELECT id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_on_image, fallback_provider_id, fallback_provider_model, created_at FROM model_mappings WHERE server_key_id = ? ORDER BY created_at", keyID)
+	rows, err := db.Query("SELECT id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_on_image, fallback_provider_id, fallback_provider_model, created_at, routing_json FROM model_mappings WHERE server_key_id = ? ORDER BY created_at", keyID)
 	if err != nil {
 		return nil
 	}
@@ -1034,7 +1039,7 @@ func (c *Config) loadMappingsForKeyNoLock(keyID string) []ModelMapping {
 	var out []ModelMapping
 	for rows.Next() {
 		var m ModelMapping
-		if err := rows.Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.FallbackEnabled, &m.FallbackOnImage, &m.FallbackProviderID, &m.FallbackProviderModel, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.FallbackEnabled, &m.FallbackOnImage, &m.FallbackProviderID, &m.FallbackProviderModel, &m.CreatedAt, &m.Routing); err != nil {
 			return out
 		}
 		out = append(out, m)
@@ -1053,9 +1058,9 @@ func (c *Config) GetMappingForRouting(keyID, userModel string) (*ModelMapping, *
 
 	var m ModelMapping
 	err := db.QueryRow(
-		"SELECT id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_on_image, fallback_provider_id, fallback_provider_model, created_at FROM model_mappings WHERE server_key_id = ? AND user_model = ?",
+		"SELECT id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_on_image, fallback_provider_id, fallback_provider_model, created_at, routing_json FROM model_mappings WHERE server_key_id = ? AND user_model = ?",
 		keyID, userModel,
-	).Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.FallbackEnabled, &m.FallbackOnImage, &m.FallbackProviderID, &m.FallbackProviderModel, &m.CreatedAt)
+	).Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.FallbackEnabled, &m.FallbackOnImage, &m.FallbackProviderID, &m.FallbackProviderModel, &m.CreatedAt, &m.Routing)
 	if err == sql.ErrNoRows {
 		return nil, nil, fmt.Errorf("model %q not allowed for this key", userModel)
 	}
@@ -1081,6 +1086,9 @@ func (c *Config) AddMapping(keyID string, m ModelMapping) (ModelMapping, error) 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if err := c.preparePolicy(&m, keyID, ""); err != nil {
+		return ModelMapping{}, err
+	}
 	m.ID = uuid.New().String()
 	m.ServerKeyID = keyID
 	if m.CreatedAt == "" {
@@ -1088,15 +1096,17 @@ func (c *Config) AddMapping(keyID string, m ModelMapping) (ModelMapping, error) 
 	}
 
 	_, err := db.Exec(
-		"INSERT INTO model_mappings (id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_on_image, fallback_provider_id, fallback_provider_model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		m.ID, m.ServerKeyID, m.UserModel, m.ProviderID, m.ProviderModel, m.FallbackEnabled, m.FallbackOnImage, m.FallbackProviderID, m.FallbackProviderModel, m.CreatedAt,
+		"INSERT INTO model_mappings (id, server_key_id, user_model, provider_id, provider_model, fallback_enabled, fallback_on_image, fallback_provider_id, fallback_provider_model, created_at, routing_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		m.ID, m.ServerKeyID, m.UserModel, m.ProviderID, m.ProviderModel, m.FallbackEnabled, m.FallbackOnImage, m.FallbackProviderID, m.FallbackProviderModel, m.CreatedAt, m.Routing,
 	)
 	if err != nil {
 		return ModelMapping{}, err
 	}
 
 	if idx := c.findKeyIndex(keyID); idx >= 0 {
-		c.ServerKeys[idx].Mappings = append(c.ServerKeys[idx].Mappings, m)
+		saved := m
+		saved.Routing = m.Routing.clone()
+		c.ServerKeys[idx].Mappings = append(c.ServerKeys[idx].Mappings, saved)
 	}
 	return m, nil
 }
@@ -1106,9 +1116,12 @@ func (c *Config) UpdateMapping(keyID, mappingID string, m ModelMapping) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if err := c.preparePolicy(&m, keyID, mappingID); err != nil {
+		return err
+	}
 	res, err := db.Exec(
-		"UPDATE model_mappings SET user_model = ?, provider_id = ?, provider_model = ?, fallback_enabled = ?, fallback_on_image = ?, fallback_provider_id = ?, fallback_provider_model = ? WHERE id = ? AND server_key_id = ?",
-		m.UserModel, m.ProviderID, m.ProviderModel, m.FallbackEnabled, m.FallbackOnImage, m.FallbackProviderID, m.FallbackProviderModel, mappingID, keyID,
+		"UPDATE model_mappings SET user_model = ?, provider_id = ?, provider_model = ?, fallback_enabled = ?, fallback_on_image = ?, fallback_provider_id = ?, fallback_provider_model = ?, routing_json = ? WHERE id = ? AND server_key_id = ?",
+		m.UserModel, m.ProviderID, m.ProviderModel, m.FallbackEnabled, m.FallbackOnImage, m.FallbackProviderID, m.FallbackProviderModel, m.Routing, mappingID, keyID,
 	)
 	if err != nil {
 		return err
@@ -1121,13 +1134,9 @@ func (c *Config) UpdateMapping(keyID, mappingID string, m ModelMapping) error {
 	if idx := c.findKeyIndex(keyID); idx >= 0 {
 		for j := range c.ServerKeys[idx].Mappings {
 			if c.ServerKeys[idx].Mappings[j].ID == mappingID {
-				c.ServerKeys[idx].Mappings[j].UserModel = m.UserModel
-				c.ServerKeys[idx].Mappings[j].ProviderID = m.ProviderID
-				c.ServerKeys[idx].Mappings[j].ProviderModel = m.ProviderModel
-				c.ServerKeys[idx].Mappings[j].FallbackEnabled = m.FallbackEnabled
-				c.ServerKeys[idx].Mappings[j].FallbackOnImage = m.FallbackOnImage
-				c.ServerKeys[idx].Mappings[j].FallbackProviderID = m.FallbackProviderID
-				c.ServerKeys[idx].Mappings[j].FallbackProviderModel = m.FallbackProviderModel
+				m.ID, m.ServerKeyID, m.CreatedAt = mappingID, keyID, c.ServerKeys[idx].Mappings[j].CreatedAt
+				m.Routing = m.Routing.clone()
+				c.ServerKeys[idx].Mappings[j] = m
 				break
 			}
 		}
@@ -1209,7 +1218,8 @@ var ErrProviderReferenced = errors.New("provider is referenced by a model mappin
 
 func providerReferenced(providerID string) (bool, error) {
 	var n int
-	err := db.QueryRow("SELECT COUNT(*) FROM model_mappings WHERE provider_id = ? OR fallback_provider_id = ?", providerID, providerID).Scan(&n)
+	err := db.QueryRow(`SELECT COUNT(*) FROM model_mappings WHERE provider_id = ? OR fallback_provider_id = ?
+		OR EXISTS(SELECT 1 FROM json_each(routing_json,'$.extra_fallbacks') WHERE json_extract(value,'$.provider_id')=?)`, providerID, providerID, providerID).Scan(&n)
 	if err != nil {
 		return false, err
 	}

@@ -1,113 +1,197 @@
 package proxy
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
 
-// 429 熔断参数。做成变量便于测试缩短冷却时间。
-var (
-	// rateLimitBreakerThreshold 同一供应商连续 429 达到该次数后进入熔断。
-	rateLimitBreakerThreshold = 3
-	// rateLimitBreakerCooldown 熔断冷却时长；到期后自动回主并重新累计。
-	rateLimitBreakerCooldown = time.Minute
-)
+// Health is per configured account. Count final outcomes of each target,
+// not each internal retry. One real request probes after the cooling period.
+var rateLimitBreakerThreshold = 3
+var rateLimitBreakerCooldown = time.Minute
+var providerRateLimitBreaker = newRateLimitBreaker()
 
-// rateLimitBreaker 按供应商记录连续 429 次数，并在达到阈值后开启冷却期。
-// 冷却期内，映射配置了兜底的请求会直接使用兜底，不再请求主上游。
 type rateLimitBreaker struct {
 	mu     sync.Mutex
 	states map[string]*breakerState
-	now    func() time.Time // 测试可替换
+	now    func() time.Time
 }
 
 type breakerState struct {
-	consecutive429 int
-	openUntil      time.Time
+	openUntil                 time.Time
+	failureKind               string
+	failures                  int
+	probe                     bool
+	generation                uint64
+	lastSwitch                int64
+	switchReason, switchModel string
+	lastReason                string
+	lastAt                    int64
+	outcomes                  [50]bool
+	next, samples, ok         int
 }
 
-// providerRateLimitBreaker 是进程级单例：429 通常代表账户/套餐级别的限制，
-// 同一供应商下所有映射共享熔断状态。进程重启后清零。
-var providerRateLimitBreaker = newRateLimitBreaker()
+type healthTicket struct {
+	b          *rateLimitBreaker
+	state      *breakerState
+	generation uint64
+	probe      bool
+}
+
+type ProviderHealth struct {
+	State        string `json:"state"`
+	Failures     int    `json:"failures"`
+	Remaining    int    `json:"remaining_seconds"`
+	LastReason   string `json:"last_reason"`
+	LastAt       int64  `json:"last_at"`
+	LastSwitch   int64  `json:"last_switch"`
+	SwitchReason string `json:"switch_reason,omitempty"`
+	SwitchModel  string `json:"switch_model,omitempty"`
+	Samples      int    `json:"samples"`
+	Successes    int    `json:"successes"`
+	Probing      bool   `json:"probing"`
+}
 
 func newRateLimitBreaker() *rateLimitBreaker {
-	return &rateLimitBreaker{
-		states: make(map[string]*breakerState),
-		now:    time.Now,
-	}
+	return &rateLimitBreaker{states: map[string]*breakerState{}, now: time.Now}
 }
 
-// isOpen 返回供应商是否处于 429 熔断冷却期。
-// 冷却到期时清除状态：下一次请求直接打主，重新累计连续 429。
-func (b *rateLimitBreaker) isOpen(providerID string) bool {
-	if b == nil || providerID == "" {
-		return false
-	}
+func (b *rateLimitBreaker) isOpen(id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
-	st := b.states[providerID]
-	if st == nil || st.openUntil.IsZero() {
-		return false
-	}
-	if !b.now().Before(st.openUntil) {
-		delete(b.states, providerID)
-		return false
-	}
-	return true
+	s := b.states[id]
+	return s != nil && (s.probe || b.now().Before(s.openUntil))
 }
 
-// recordPrimary429 记录一次主供应商返回 429。
-// 连续达到阈值时开启熔断并返回 true（用于打日志）。
-func (b *rateLimitBreaker) recordPrimary429(providerID string) bool {
-	if b == nil || providerID == "" {
-		return false
-	}
+// Preserve primary-only mappings: without a viable alternative an open
+// breaker stays advisory. A half-open probe is always exclusive.
+func (b *rateLimitBreaker) acquire(id string, allowOpen bool) *healthTicket {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
-	st := b.states[providerID]
-	if st == nil {
-		st = &breakerState{}
-		b.states[providerID] = st
+	s := b.states[id]
+	if s == nil {
+		s = &breakerState{}
+		b.states[id] = s
 	}
-	// 已在冷却期内的防御性处理：不重复触发。
-	if !st.openUntil.IsZero() {
-		return false
+	open := b.now().Before(s.openUntil)
+	if s.probe || (open && !allowOpen) {
+		return nil
 	}
-
-	st.consecutive429++
-	if st.consecutive429 >= rateLimitBreakerThreshold {
-		st.consecutive429 = 0
-		st.openUntil = b.now().Add(rateLimitBreakerCooldown)
-		return true
-	}
-	return false
+	s.probe = !open && !s.openUntil.IsZero()
+	return &healthTicket{b: b, state: s, generation: s.generation, probe: s.probe}
 }
 
-// recordNon429 记录一次非 429 的主供应商结果（成功或其它错误），
-// 打断“连续 429”计数。已开启的冷却期不受影响。
-func (b *rateLimitBreaker) recordNon429(providerID string) {
-	if b == nil || providerID == "" {
+func failureClass(reason string) string {
+	switch reason {
+	case "http_429":
+		return "limit"
+	case "network", "timeout", "stream_error", "http_408":
+		return "unavailable"
+	}
+	if strings.HasPrefix(reason, "http_5") {
+		return "unavailable"
+	}
+	return ""
+}
+
+func (t *healthTicket) finish(reason string) {
+	if t == nil {
 		return
 	}
+	b, s := t.b, t.state
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
-	st := b.states[providerID]
-	if st == nil {
+	now := b.now()
+	if t.generation != s.generation {
 		return
 	}
-	if st.openUntil.IsZero() {
-		delete(b.states, providerID)
+	if t.probe {
+		s.probe = false
+	}
+	kind := failureClass(reason)
+	// Neither count client errors, cancellations or unsupported modalities
+	// against an account, nor use them as evidence of a successful recovery.
+	if kind == "" && reason != "success" {
+		return
+	}
+	if s.outcomes[s.next] {
+		s.ok--
+	}
+	s.outcomes[s.next] = kind == ""
+	if s.outcomes[s.next] {
+		s.ok++
+	}
+	s.samples = min(len(s.outcomes), s.samples+1)
+	s.next = (s.next + 1) % len(s.outcomes)
+	if !s.openUntil.IsZero() && !t.probe {
+		return
+	}
+	s.lastReason = reason
+	s.lastAt = now.UnixMilli()
+	if kind == "" {
+		s.failureKind = ""
+		s.failures = 0
+		s.openUntil = time.Time{}
+		return
+	}
+	if s.failureKind != kind {
+		s.failureKind = kind
+		s.failures = 0
+	}
+	s.failures++
+	if t.probe || s.failures >= rateLimitBreakerThreshold {
+		s.openUntil = now.Add(rateLimitBreakerCooldown)
+		s.generation++ // late completions cannot release a later probe
 	}
 }
 
-// reset 清空所有状态（测试用）。
+func (b *rateLimitBreaker) snapshot() map[string]ProviderHealth {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make(map[string]ProviderHealth, len(b.states))
+	now := b.now()
+	for id, s := range b.states {
+		state := "unknown"
+		switch {
+		case now.Before(s.openUntil):
+			state = "open"
+		case !s.openUntil.IsZero():
+			state = "half_open"
+		case s.failures > 0:
+			state = "degraded"
+		case s.samples > 0:
+			state = "healthy"
+		}
+		out[id] = ProviderHealth{
+			State: state, Failures: s.failures,
+			Remaining:  max(0, int((s.openUntil.Sub(now)+time.Second-1)/time.Second)),
+			LastReason: s.lastReason, LastAt: s.lastAt, LastSwitch: s.lastSwitch,
+			SwitchReason: s.switchReason, SwitchModel: s.switchModel,
+			Samples: s.samples, Successes: s.ok, Probing: s.probe,
+		}
+	}
+	return out
+}
+
+func HealthSnapshot() map[string]ProviderHealth { return providerRateLimitBreaker.snapshot() }
+func ForgetHealth(id string) {
+	b := providerRateLimitBreaker
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.states, id)
+}
+
+func (b *rateLimitBreaker) markSwitch(id, model, reason string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if s := b.states[id]; s != nil {
+		s.lastSwitch = b.now().UnixMilli()
+		s.switchModel, s.switchReason = model, reason
+	}
+}
+
 func (b *rateLimitBreaker) reset() {
-	if b == nil {
-		return
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.states = make(map[string]*breakerState)

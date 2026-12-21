@@ -124,6 +124,9 @@ func setupTestDB(t *testing.T) func() {
 
 	prev := db
 	db = testDB
+	if err := initDB(); err != nil {
+		t.Fatal(err)
+	}
 
 	return func() {
 		testDB.Close()
