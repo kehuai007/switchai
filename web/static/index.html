@@ -242,6 +242,7 @@
             </div>
         </header>
 
+        <section id="balanceOverview" aria-label="DeepSeek 账户余额" hidden></section>
         <div class="overview" data-period="today">
             <div class="period-switch" role="group" aria-label="统计时段">
                 <button type="button" data-period="today" aria-pressed="true">今日统计</button>
@@ -1554,7 +1555,6 @@
             ws.onmessage = (event) => {
                 lastWsMessageAt = Date.now();
                 const data = JSON.parse(event.data);
-                console.log('WebSocket message received:', data);
                 if (data.total_input_tokens !== undefined) {
                     updateStats(data);
                     // 今日统计从 key_stats 的 today_* 字段汇总；
@@ -1627,6 +1627,11 @@
                 showLoginPage();
                 return;
             }
+            const serverDate = Date.parse(res.headers.get('Date'));
+            if (Number.isFinite(serverDate)) {
+                const delta = serverDate - Date.now();
+                serverTimeOffset = Math.abs(delta) > 2000 ? delta : 0;
+            }
             const data = await res.json();
             providers = data.providers || [];
 
@@ -1634,6 +1639,7 @@
             providers.sort((a, b) => (a.order || 0) - (b.order || 0));
 
             renderProviders();
+            ProviderTools.renderBalances();
 
             // Drain any quota updates that arrived before providers were loaded.
             if (pendingQuotaUpdates.length) {
@@ -1679,6 +1685,7 @@
                     if (toggleLabel) card.appendChild(toggleLabel);
                 }
             }
+            ProviderTools.renderBalances();
         }
 
         // Delegated handler: survives re-renders of provider list.

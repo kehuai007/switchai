@@ -94,56 +94,131 @@ const ProviderTools = (() => {
         update();
     }
 
+    const refreshing=new Set();
     async function refreshBalance(id){
-        const selector=`[data-refresh-balance="${CSS.escape(id)}"]`;
-        const button=document.querySelector(selector);
-        if(button){button.disabled=true;button.textContent='查询中…'}
+        if(refreshing.has(id))return;
+        refreshing.add(id);
+        const buttons=()=>document.querySelectorAll(`[data-refresh-balance="${CSS.escape(id)}"]`);
+        for(const b of buttons()){b.disabled=true;b.textContent='查询中…'}
         let error='';
-        try{await api('providers/'+encodeURIComponent(id)+'/balance/refresh',{})}
-        catch(e){error=e.message}
-        try{await loadProviders()}catch{error='无法读取余额，请稍后重试'}
-        if(error){
-            const current=document.querySelector(selector);
-            if(current){
-                current.disabled=false;current.textContent='刷新余额';
-                if(!providers.find(p=>p.id===id)?.quota_error){
-                    current.closest('.provider-item').querySelector('.balance-state').textContent=error;
+        try{
+            try{await api('providers/'+encodeURIComponent(id)+'/balance/refresh',{})}
+            catch(e){error=e.message}
+            try{await loadProviders()}catch{error='无法读取余额，请稍后重试'}
+        }finally{
+            refreshing.delete(id);
+            for(const b of buttons()){
+                b.disabled=false;b.textContent='刷新余额';
+                if(error&&!providers.find(p=>p.id===id)?.quota_error){
+                    const state=b.closest('.provider-item,.home-balance')?.querySelector('.balance-state');
+                    if(state)state.textContent=error;
                 }
             }
         }
     }
 
-    function balance(p){
+    // HTTP uses Unix milliseconds and WebSocket snapshots use Go timestamps.
+    const balanceTTL=120000;
+    const now=()=>Date.now()+serverTimeOffset;
+    const millis=value=>typeof value==='number'?value:Date.parse(value)||0;
+    const timeLabel=at=>new Date(at).toLocaleTimeString('zh-CN',{hour12:false});
+    const money=(currency,amount)=>amount==null||amount===''?'—':(currency==='CNY'?'¥':'$')+escapeHtml(amount);
+    function balanceView(p){
         const d=p.deepseek,w=p.quota_interval||{},account=w.balance;
-        const ts=typeof w.last_success_at==='number'?w.last_success_at:Date.parse(w.last_success_at);
-        const money=(currency,amount)=>(currency==='CNY'?'¥':'$')+escapeHtml(amount);
+        const ts=millis(w.last_success_at),last=Math.max(ts,millis(w.last_error_at),0);
+        const seconds=w.refresh_seconds||60;
         const threshold=money(d.currency,(d.threshold_cents/100).toFixed(2));
         // Drop sub-cent digits only for comparison. Do not round an amount up to the threshold.
         const below=amount=>Number(amount.replace(/(\.\d{2})\d+$/,'$1'))<d.threshold_cents/100;
         const rule=d.block_enabled?'低于 '+threshold+' 时尝试备用':'仅查看余额';
-        let state='',amounts='',warn=false;
+        let state='',infos=[],warn=false;
         if(!p.is_active)state='激活后查询余额';
-        else if(p.quota_error||(account&&(!ts||Date.now()-ts>=120000))){
+        else if(p.quota_error||(account&&(!ts||now()-ts>=balanceTTL))){
             state=(p.quota_error||'数据过期')+' · 暂停拦截';warn=true;
         }else if(!account)state='等待余额查询';
         else{
-            const entry=account.balance_infos.find(v=>v.currency===d.currency);
+            infos=account.balance_infos;
+            const entry=infos.find(v=>v.currency===d.currency);
             if(!entry){state='币种不匹配 · 暂停拦截';warn=true}
             else if(!account.is_available||below(entry.total_balance)){
                 state=account.is_available?'低于最低余额':'账户无可用余额';
                 if(d.block_enabled)state+=' · 暂停转发';
                 warn=true;
             }else state='余额充足';
-            amounts=account.balance_infos.map(v=>{
-                const format=n=>money(v.currency,n);
-                const breakdown=[v.topped_up_balance&&'充值 '+format(v.topped_up_balance),v.granted_balance&&'赠金 '+format(v.granted_balance)].filter(Boolean).join('　');
-                return `<div class="balance-total">可用余额 <strong>${format(v.total_balance)}</strong> ${v.currency==='CNY'?'CNY':'USD'}</div>
-                    <div class="quota-stamp">${breakdown}</div>`;
-            }).join('');
         }
-        const stamp=ts>0?' · '+new Date(ts).toLocaleTimeString('zh-CN',{hour12:false})+' 更新':'';
-        return `<div class="balance-summary"><div class="balance-state${warn?' warn':''}">${escapeHtml(state)}</div>
+        return {infos,state:escapeHtml(state),warn,rule,ts,last,seconds};
+    }
+
+    function balance(p){
+        const {infos,state,warn,rule,ts}=balanceView(p);
+        const amounts=infos.map(v=>{
+            const format=n=>money(v.currency,n);
+            const breakdown=[v.topped_up_balance&&'充值 '+format(v.topped_up_balance),v.granted_balance&&'赠金 '+format(v.granted_balance)].filter(Boolean).join('　');
+            return `<div class="balance-total">可用余额 <strong>${format(v.total_balance)}</strong> ${escapeHtml(v.currency)}</div>
+                <div class="quota-stamp">${breakdown}</div>`;
+        }).join('');
+        const stamp=ts>0?' · '+timeLabel(ts)+' 更新':'';
+        return `<div class="balance-summary"><div class="balance-state${warn?' warn':''}">${state}</div>
             ${amounts}<div class="quota-stamp">${rule}${stamp}</div></div>`;
+    }
+
+    function homeBalance(p){
+        const {infos,state,warn,rule,ts,last,seconds}=balanceView(p);
+        const expiry=infos.length?ts+balanceTTL:0;
+        const action=p.deepseek.block_enabled?'阈值 '+money(p.deepseek.currency,(p.deepseek.threshold_cents/100).toFixed(2)):rule;
+        const amounts=(infos.length?infos:[{currency:p.deepseek.currency}]).map(v=>`
+            <dl class="home-amounts">
+                <div><dt>可用余额 · ${escapeHtml(v.currency)}</dt><dd class="available-balance">${money(v.currency,v.total_balance)}</dd></div>
+                <div><dt>充值余额</dt><dd>${money(v.currency,v.topped_up_balance)}</dd></div>
+                <div><dt>赠金余额</dt><dd>${money(v.currency,v.granted_balance)}</dd></div>
+            </dl>`).join('');
+        const latest=last>0?(p.quota_error?'查询失败 ':'上次更新 ')+timeLabel(last):'等待首次查询';
+        const next=last>0?last+seconds*1000:0;
+        return `<article class="home-balance card" data-balance-id="${escapeHtml(p.id)}">
+            <div class="home-account">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M19 8V5H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a2 2 0 0 1-2-2V7"/><path d="M21 12h-4a2.5 2.5 0 0 0 0 5h4"/>
+                </svg>
+                <div><h2>${escapeHtml(p.name)}</h2>
+                    <span class="balance-state${warn?' warn':''}">${state}</span> · <span class="home-rule">${action}</span></div>
+            </div>
+            <div class="home-totals">${amounts}</div>
+            <div class="home-poll"><div>每 ${seconds} 秒查询<span data-next-query="${next}" data-expires="${expiry}"></span></div>
+                <div>${latest}</div></div>
+            <button type="button" class="btn-neutral" data-refresh-balance="${escapeHtml(p.id)}" onclick="ProviderTools.refreshBalance(this.dataset.refreshBalance)">刷新余额</button>
+        </article>`;
+    }
+
+    // The server owns the poll. This timer only updates labels, even with multiple tabs.
+    let timer,previousMarkup='';
+    function tick(){
+        if(document.hidden)return;
+        const at=now();
+        let expired=false;
+        for(const el of document.querySelectorAll('#balanceOverview [data-next-query]')){
+            const next=Number(el.dataset.nextQuery),expires=Number(el.dataset.expires);
+            const left=Math.ceil((next-at)/1000);
+            el.textContent=!next?'':left>0?' · 下次约 '+left+' 秒后':' · 等待更新';
+            // A disconnected browser may not receive a snapshot at expiry.
+            if(expires&&at>=expires){
+                const id=el.closest('[data-balance-id]').dataset.balanceId;
+                const provider=providers.find(p=>p.id===id);
+                const card=document.querySelector(`.quota-stat[data-pid="${CSS.escape(id)}"]`);
+                if(card&&provider?.deepseek?.currency)card.innerHTML=balance(provider);
+                expired=true;
+            }
+        }
+        if(expired)renderBalances();
+    }
+    function renderBalances(){
+        const panel=document.getElementById('balanceOverview');
+        const html=providers.filter(p=>p.is_active&&p.deepseek?.currency).map(homeBalance).join('');
+        if(previousMarkup===html)return;
+        previousMarkup=html;
+        panel.hidden=!html;
+        panel.innerHTML=html;
+        clearInterval(timer);
+        if(html){tick();timer=setInterval(tick,1000)}
     }
 
     function templates(){
@@ -212,5 +287,5 @@ const ProviderTools = (() => {
         });
         form.querySelector('[type=submit]').disabled=items.every(row=>row.conflict);
     }
-    return {quota,balance,refreshBalance,templates};
+    return {quota,balance,renderBalances,refreshBalance,templates};
 })();

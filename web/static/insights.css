@@ -50,7 +50,7 @@
 .tool-dialog .import-entry input{width:17px;flex:none}
 .tool-dialog .import-entry small{display:block;line-height:1.6}
 .tool-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;background:var(--soft);padding:14px;line-height:1.7;border-radius:10px}
-.tool-dialog .warn,.balance-summary .warn{color:#9d4e03}
+.tool-dialog .warn,.balance-summary .warn,.home-account .warn{color:#9d4e03}
 .balance-fields,.bridge-fields,.quota-explanation{display:grid;gap:10px;min-width:0}
 .balance-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(195px,100%),1fr));gap:12px}
 .tool-dialog .balance-toggle{display:flex;align-items:center;gap:8px;cursor:pointer}
@@ -83,4 +83,36 @@
  .tool-fields{grid-template-columns:minmax(0,1fr)}
  .insight-actions button{font-size:13px;padding-inline:10px}
  #providerActions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+}
+
+/* The home balance strip and the provider list use the same cached sample. */
+.home-balance.card{display:grid;grid-template-columns:minmax(190px,1.1fr) minmax(320px,2.4fr) auto auto;gap:clamp(14px,2vw,34px);align-items:center;padding-block:18px}
+.home-account,.home-poll,.home-amounts dt{font-size:12px;color:var(--muted);line-height:1.7}
+.home-account{display:flex;align-items:center;gap:12px;min-width:0;overflow-wrap:anywhere}
+.home-account svg{width:40px;height:40px;flex:none;background:var(--accent-bg);color:var(--accent);border-radius:12px;padding:8px}
+.home-account h2{font-size:16px;margin:0}
+.home-account .home-rule{display:inline-block}
+.home-amounts{display:grid;grid-template-columns:1.3fr 1fr 1fr;gap:12px;align-items:center;margin:0;min-width:0}
+.home-amounts div{min-width:0;border-left:1px solid var(--line);padding-left:clamp(12px,2vw,32px)}
+.home-amounts dd{font-size:18px;font-weight:650;overflow-wrap:anywhere;line-height:1.4;margin:0}
+.home-amounts .available-balance{font-size:clamp(21px,1.8vw,27px);color:var(--accent-ink)}
+.home-amounts+.home-amounts{margin-top:8px}
+.home-amounts,.home-poll{font-variant-numeric:tabular-nums}
+.home-poll{min-width:172px}
+.home-balance button{font-size:13px;white-space:nowrap}
+@media(max-width:1000px){
+ .home-balance.card{grid-template-columns:1fr auto;gap:14px}
+ .home-totals{grid-column:1/-1;grid-row:2}
+ .home-amounts div:first-child{border:0;padding-left:0}
+ .home-poll{grid-column:1/-1;grid-row:3;display:flex;justify-content:space-between;gap:4px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--line)}
+ .home-balance button{grid-row:1;grid-column:2}
+}
+@media(max-width:480px){
+ .home-balance.card{gap:10px;padding-block:14px}
+ .home-account svg{display:none}
+ .home-balance button{padding-inline:10px}
+ .home-amounts{gap:7px}
+ .home-amounts div{padding-left:8px}
+ .home-amounts dd{font-size:15px}
+ .home-amounts .available-balance{font-size:18px}
 }

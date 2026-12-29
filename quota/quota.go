@@ -25,6 +25,7 @@ type Snapshot struct {
 // IntervalWindow describes one of the two quota windows (interval = ~5h,
 // weekly = ~7d) as returned by the upstream token_plan endpoint.
 type IntervalWindow struct {
+	RefreshSeconds   int                    `json:"refresh_seconds,omitempty"`
 	Balance          *config.AccountBalance `json:"balance,omitempty"`
 	Source           string                 `json:"source,omitempty"`
 	Limit            float64                `json:"limit,omitempty"`

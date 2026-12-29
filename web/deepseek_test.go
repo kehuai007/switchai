@@ -74,13 +74,16 @@ func TestDeepSeekSettingsAndRefresh(t *testing.T) {
 		t.Fatal("lost settings")
 	}
 	call("POST", refresh, "", 200)
-	if got := call("GET", "", "", 200); !strings.Contains(got, `"total_balance":"1.09"`) || !strings.Contains(got, `"quota_enabled":true`) {
+	if got := call("GET", "", "", 200); !strings.Contains(got, `"total_balance":"1.09"`) || !strings.Contains(got, `"quota_enabled":true`) || !strings.Contains(got, `"refresh_seconds":60`) || !strings.Contains(got, `"last_success_at":`) {
 		t.Fatal(got)
 	}
 	if b, _ := quota.BalanceBlocked(p); !b {
 		t.Fatal("not blocked")
 	}
 	call("POST", refresh, "", 502)
+	if got := call("GET", "", "", 200); !strings.Contains(got, `"refresh_seconds":60`) || !strings.Contains(got, `"last_error_at":`) || strings.Contains(got, `"total_balance"`) {
+		t.Fatal("Failed query must include its timestamp and retry interval, without an old balance")
+	}
 	if b, _ := quota.BalanceBlocked(p); b {
 		t.Fatal("stale block")
 	}

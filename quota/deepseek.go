@@ -137,6 +137,8 @@ func refreshBalance(id string, manual bool) error {
 	if err != nil {
 		snap = &Snapshot{ProviderID: id, Interval: IntervalWindow{Source: "deepseek", LastError: err.Error(), LastErrorAt: time.Now()}}
 	}
+	// Report the backend schedule to both the initial HTTP view and live subscribers.
+	snap.Interval.RefreshSeconds = int(balanceInterval / time.Second)
 	snapshots[id] = snap
 	f.err = err
 	return err

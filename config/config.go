@@ -70,6 +70,8 @@ type Provider struct {
 // QuotaWindowJSON 描述某一条额度窗口（5h 区间或 7d 本周）的展示字段。
 // 由 web 层从 quota.Snapshot 转 json 后挂在 Provider 上返回给前端。
 type QuotaWindowJSON struct {
+	RefreshSeconds   int             `json:"refresh_seconds,omitempty"`
+	LastErrorAt      int64           `json:"last_error_at,omitempty"`
 	Balance          *AccountBalance `json:"balance,omitempty"`
 	LastSuccessAt    int64           `json:"last_success_at,omitempty"`
 	Limit            float64         `json:"limit,omitempty"`

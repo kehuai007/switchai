@@ -564,8 +564,9 @@ func handleHistoryWebSocket(c *gin.Context) {
 
 func quotaWindow(w quota.IntervalWindow) config.QuotaWindowJSON {
 	q := config.QuotaWindowJSON{
-		Balance: w.Balance,
-		Enabled: w.Enabled, RemainingPercent: w.RemainingPercent, UsedPercent: w.UsedPercent, ResetInSec: w.ResetInSec,
+		RefreshSeconds: w.RefreshSeconds,
+		Balance:        w.Balance,
+		Enabled:        w.Enabled, RemainingPercent: w.RemainingPercent, UsedPercent: w.UsedPercent, ResetInSec: w.ResetInSec,
 		ResetInHuman: w.ResetInHuman, TotalCount: w.TotalCount, UsageCount: w.UsageCount, Status: w.Status,
 		Limit: w.Limit, Remaining: w.Remaining, Period: w.Period, Unlimited: w.Unlimited,
 	}
@@ -574,6 +575,9 @@ func quotaWindow(w quota.IntervalWindow) config.QuotaWindowJSON {
 	}
 	if !w.EndTime.IsZero() {
 		q.EndTime = w.EndTime.UnixMilli()
+	}
+	if !w.LastErrorAt.IsZero() {
+		q.LastErrorAt = w.LastErrorAt.UnixMilli()
 	}
 	if !w.LastSuccessAt.IsZero() {
 		q.LastSuccessAt = w.LastSuccessAt.UnixMilli()
