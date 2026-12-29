@@ -701,6 +701,7 @@ func proxyHandler(c *gin.Context) {
 		}
 	}()
 	// Release the parsed conversation before a long response.
+	run.functionNames = in.functionNames
 	c.Set("gateway.input", nil)
 	resp := attempt.resp
 	defer resp.Body.Close()
@@ -791,7 +792,10 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 	needsConversion := provider.IsOpenAIFormat != isIncomingOpenAIFormat
 	var o2c *openAIToClaudeStream
 	var c2o *claudeToOpenAIStream
-	if needsConversion {
+	bridge := newProtocolOutput(provider, path, actualModel, true, run.functionNames)
+	if bridge != nil {
+		needsConversion = true
+	} else if needsConversion {
 		if provider.IsOpenAIFormat {
 			o2c = newOpenAIToClaudeStream()
 		} else {
@@ -837,6 +841,9 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 			continue
 		}
 		if data == "[DONE]" {
+			if bridge != nil && bridge.wire != config.Chat {
+				break
+			}
 			completed = true
 			if needsConversion {
 				break
@@ -844,8 +851,34 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 			continue
 		}
 		var event map[string]any
-		if err := json.Unmarshal([]byte(data), &event); err != nil {
+		var decodeErr error
+		if bridge != nil {
+			decodeErr = decodeJSON([]byte(data), &event)
+		} else {
+			decodeErr = json.Unmarshal([]byte(data), &event)
+		}
+		if decodeErr != nil {
 			if needsConversion {
+				completed = false
+				break
+			}
+			continue
+		}
+		if bridge != nil {
+			bridge.feed(event)
+			if firstTokenTime.IsZero() && bridge.bytes > 0 {
+				firstTokenTime = time.Now()
+			}
+			if bridge.failed {
+				upstreamFailed = true
+				writeFrame(bridge.errorFrame())
+				break
+			}
+			if !writeFrames(bridge.takeFrames()) {
+				break
+			}
+			completed = bridge.completed
+			if completed && (bridge.wire == config.Responses || bridge.wire == config.Messages) {
 				break
 			}
 			continue
@@ -854,7 +887,7 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 		if event["error"] != nil || kind == "error" || kind == "response.failed" {
 			upstreamFailed = true
 		}
-		if kind == "message_stop" || kind == "response.completed" {
+		if kind == "message_stop" || kind == "response.completed" || kind == "response.incomplete" {
 			completed = true
 		}
 		choices := asSlice(event["choices"])
@@ -909,10 +942,19 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 			c.Status(status)
 		}
 		failure := map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "upstream stream incomplete or event too large"}}
-		if isIncomingOpenAIFormat {
+		if bridge != nil {
+			writeFrame(bridge.errorFrame())
+		} else if isIncomingOpenAIFormat {
 			writeFrame(openAIStreamFrame(failure))
 		} else {
 			writeFrame(anthropicSSEFrame("error", failure))
+		}
+	case bridge != nil:
+		if _, err := bridge.finish(); err != nil {
+			status = 502
+			writeFrame(bridge.errorFrame())
+		} else if !writeFrames(bridge.takeFrames()) {
+			status = 499
 		}
 	case o2c != nil:
 		if !writeFrames(o2c.Finish()) {
@@ -923,7 +965,9 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 			status = 499
 		}
 	}
-	if o2c != nil {
+	if bridge != nil {
+		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, model = bridge.in, bridge.out, bridge.read, bridge.write, bridge.model
+	} else if o2c != nil {
 		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens = o2c.Usage()
 		model = o2c.ModelName()
 	} else if c2o != nil {
@@ -1028,7 +1072,16 @@ func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *conf
 
 	// 解析响应以获取 token 使用情况和模型信息
 	responseBodyForHistory := historyBody(respBody)
-	if resp.StatusCode == 200 && len(respBody) > 0 {
+	bridge := newProtocolOutput(provider, path, actualModel, false, run.functionNames)
+	if bridge != nil {
+		respBody, resp.StatusCode = bridge.translate(respBody, resp.StatusCode)
+		resp.Header.Set("Content-Type", "application/json")
+		c.Header("Content-Type", "application/json")
+		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, model = bridge.in, bridge.out, bridge.read, bridge.write, bridge.model
+		if bridge.failed && run.current >= 0 && run.steps[run.current].Reason == "success" {
+			run.steps[run.current].Reason = "upstream_error"
+		}
+	} else if resp.StatusCode == 200 && len(respBody) > 0 {
 		if m, in, out, cacheRead, cacheWrite := extractResponseUsage(respBody, provider.IsOpenAIFormat); m != "" || in+out+cacheRead+cacheWrite > 0 {
 			if m != "" {
 				model = m
@@ -1080,7 +1133,7 @@ func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *conf
 
 	// 如果请求格式与提供商格式不匹配，需要转换响应格式
 	needsConversion := provider.IsOpenAIFormat != isIncomingOpenAIFormat
-	if needsConversion && resp.StatusCode == 200 && len(respBody) > 0 {
+	if bridge == nil && needsConversion && resp.StatusCode == 200 && len(respBody) > 0 {
 		if !provider.IsOpenAIFormat && isIncomingOpenAIFormat {
 			// 提供商是 Anthropic 格式，请求是 OpenAI 格式，响应是 Anthropic，需要转为 OpenAI
 			var claudeResp map[string]interface{}

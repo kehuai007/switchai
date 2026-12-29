@@ -45,16 +45,18 @@ type AccountBalance struct {
 }
 
 type Provider struct {
-	PreferredAPI   string `json:"preferred_api,omitempty"` // Template hint only. Routing always uses IsOpenAIFormat.
-	ID             string `json:"id"`
-	Name           string `json:"name"`
-	BaseURL        string `json:"base_url"`
-	APIKey         string `json:"api_key"`
-	Model          string `json:"model"`
-	IsActive       bool   `json:"is_active"`
-	CreatedAt      string `json:"created_at"`
-	Order          int    `json:"order"`
-	IsOpenAIFormat bool   `json:"is_openai_format"` // 标识是否为 OpenAI 格式的 API
+	PreferredAPI     string               `json:"preferred_api,omitempty"` // Legacy template hint, never used for routing.
+	UpstreamProtocol string               `json:"upstream_protocol,omitempty"`
+	Capabilities     ProviderCapabilities `json:"capabilities"`
+	ID               string               `json:"id"`
+	Name             string               `json:"name"`
+	BaseURL          string               `json:"base_url"`
+	APIKey           string               `json:"api_key"`
+	Model            string               `json:"model"`
+	IsActive         bool                 `json:"is_active"`
+	CreatedAt        string               `json:"created_at"`
+	Order            int                  `json:"order"`
+	IsOpenAIFormat   bool                 `json:"is_openai_format"` // 标识是否为 OpenAI 格式的 API
 
 	// Monetary settings are independent of the MiniMax/OpenRouter percentage gate.
 	DeepSeek            DeepSeekSettings `json:"deepseek"`
@@ -97,7 +99,7 @@ type QuotaWindowJSON struct {
 //   - 如果 BaseURL 已经以 /v1 结尾（指向 API v1 根），endpoint 直接拼接；
 //   - 否则在 BaseURL 和 endpoint 之间插入 /v1；
 //
-// 调用方不需要关心上游是否真的暴露 /v1 —— 这里只负责 URL 字符串拼接，协议层语义由 IsOpenAIFormat
+// 调用方不需要关心上游是否真的暴露 /v1 —— 这里只负责 URL 字符串拼接，协议层语义由 UpstreamProtocol
 // 等配置字段决定（参见 Provider.ChatEndpointURL）。
 func BuildProviderURL(baseURL, endpoint string) string {
 	base := strings.TrimRight(baseURL, "/")
@@ -108,16 +110,6 @@ func BuildProviderURL(baseURL, endpoint string) string {
 		return base + endpoint
 	}
 	return base + "/v1" + endpoint
-}
-
-// ChatEndpointURL 返回 provider 主端点（chat completions 或 messages）的完整 URL。
-// 由 IsOpenAIFormat 决定选哪条路径（OpenAI 用 /chat/completions，Anthropic 用 /messages），
-// URL 拼接复用 BuildProviderURL 以避免 /v1/v1 或 // 这类非法 URL。
-func (p *Provider) ChatEndpointURL() string {
-	if p.IsOpenAIFormat {
-		return BuildProviderURL(p.BaseURL, "/chat/completions")
-	}
-	return BuildProviderURL(p.BaseURL, "/messages")
 }
 
 // GetSupportedModels 解析 Model 字段（"X;Y;Z" 或单值），返回 trim 并过滤空段后的模型名列表。
@@ -326,6 +318,8 @@ func initDB() error {
 		return err
 	}
 	for _, column := range []string{
+		"upstream_protocol TEXT NOT NULL DEFAULT ''",
+		"capabilities TEXT NOT NULL DEFAULT '{}'",
 		"deepseek_currency TEXT NOT NULL DEFAULT ''",
 		"deepseek_threshold_cents INTEGER NOT NULL DEFAULT 0",
 		"deepseek_block_enabled INTEGER NOT NULL DEFAULT 0",
@@ -387,7 +381,7 @@ func (c *Config) Load() error {
 	}
 
 	// 加载 providers
-	rows, err := db.Query("SELECT id, name, base_url, api_key, model, is_active, created_at, order_num, COALESCE(is_openai_format, 0), COALESCE(quota_block_enabled, 0), COALESCE(quota_block_threshold, 99), quota_path,preferred_api,deepseek_currency,deepseek_threshold_cents,deepseek_block_enabled FROM providers ORDER BY order_num")
+	rows, err := db.Query("SELECT id, name, base_url, api_key, model, is_active, created_at, order_num, COALESCE(is_openai_format, 0), COALESCE(quota_block_enabled, 0), COALESCE(quota_block_threshold, 99), quota_path,preferred_api,deepseek_currency,deepseek_threshold_cents,deepseek_block_enabled,upstream_protocol,capabilities FROM providers ORDER BY order_num")
 	if err != nil {
 		return err
 	}
@@ -401,11 +395,18 @@ func (c *Config) Load() error {
 		var isOpenAIFormat int
 		var quotaBlock int
 		var quotaThreshold int
-		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &isActive, &p.CreatedAt, &p.Order, &isOpenAIFormat, &quotaBlock, &quotaThreshold, &p.QuotaPath, &p.PreferredAPI, &p.DeepSeek.Currency, &p.DeepSeek.ThresholdCents, &p.DeepSeek.BlockEnabled); err != nil {
+		var caps string
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &isActive, &p.CreatedAt, &p.Order, &isOpenAIFormat, &quotaBlock, &quotaThreshold, &p.QuotaPath, &p.PreferredAPI, &p.DeepSeek.Currency, &p.DeepSeek.ThresholdCents, &p.DeepSeek.BlockEnabled, &p.UpstreamProtocol, &caps); err != nil {
 			return err
 		}
 		p.IsActive = isActive == 1
 		p.IsOpenAIFormat = isOpenAIFormat == 1
+		if err := json.Unmarshal([]byte(caps), &p.Capabilities); err != nil {
+			return err
+		}
+		if err := p.NormalizeProtocol(); err != nil {
+			return err
+		}
 		p.QuotaBlockThreshold = quotaThreshold
 		c.QuotaBlockEnabled[p.ID] = quotaBlock == 1
 		c.Providers = append(c.Providers, p)
@@ -495,8 +496,9 @@ func (c *Config) save() error {
 			quotaBlock = 1
 		}
 		// Omit a missing percentage threshold so legacy callers still get DB DEFAULT 99.
-		cols := "id,name,base_url,api_key,model,is_active,created_at,order_num,is_openai_format,quota_block_enabled,quota_path,preferred_api,deepseek_currency,deepseek_threshold_cents,deepseek_block_enabled"
-		args := []any{p.ID, p.Name, p.BaseURL, p.APIKey, p.Model, isActive, p.CreatedAt, p.Order, isOpenAIFormat, quotaBlock, p.QuotaPath, p.PreferredAPI, p.DeepSeek.Currency, p.DeepSeek.ThresholdCents, p.DeepSeek.BlockEnabled}
+		caps, _ := json.Marshal(p.Capabilities)
+		cols := "id,name,base_url,api_key,model,is_active,created_at,order_num,is_openai_format,quota_block_enabled,quota_path,preferred_api,deepseek_currency,deepseek_threshold_cents,deepseek_block_enabled,upstream_protocol,capabilities"
+		args := []any{p.ID, p.Name, p.BaseURL, p.APIKey, p.Model, isActive, p.CreatedAt, p.Order, isOpenAIFormat, quotaBlock, p.QuotaPath, p.PreferredAPI, p.DeepSeek.Currency, p.DeepSeek.ThresholdCents, p.DeepSeek.BlockEnabled, p.UpstreamProtocol, string(caps)}
 		if p.QuotaBlockThreshold != 0 {
 			cols += ",quota_block_threshold"
 			args = append(args, p.QuotaBlockThreshold)
@@ -641,6 +643,9 @@ func (c *Config) publish(next *Config) error {
 }
 
 func (base *Config) AddProvider(p Provider) error {
+	if err := p.NormalizeProtocol(); err != nil {
+		return err
+	}
 	base.mu.Lock()
 	defer base.mu.Unlock()
 	c := base.draft()
@@ -688,6 +693,9 @@ func (c *Config) EditProvider(id string, edit func(*Provider)) (Provider, error)
 		}
 		p := old
 		edit(&p)
+		if err := p.NormalizeProtocol(); err != nil {
+			return Provider{}, err
+		}
 		p.ID, p.Order = id, old.Order
 		next.Providers[i] = p
 		return p, c.publish(next)

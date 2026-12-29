@@ -331,7 +331,10 @@
         <div class="card">
             <div class="section-head">
                 <h2>API 服务器密钥</h2>
-                <button class="btn-primary" onclick="showAddKeyModal()">添加密钥</button>
+                <div class="insight-actions" id="keyActions">
+                    <button class="btn-neutral" onclick="ClientAccess.show()">客户端接入</button>
+                    <button class="btn-primary" onclick="showAddKeyModal()">添加密钥</button>
+                </div>
             </div>
             <div class="key-list" id="keyList"></div>
         </div>
@@ -374,16 +377,31 @@
                         <input type="text" name="model" id="addModel" required placeholder="claude-sonnet-4-5" style="flex: 1;">
                         <button type="button" class="btn-primary" onclick="fetchModelsForAdd()" style="white-space: nowrap;">自动获取</button>
                     </div>
-                    <p style="font-size: 12px; color: #666; margin-top: 5px;">支持多个模型，用 <code>;</code> 分割。点击"自动获取"会调用 provider 的 <code>/v1/models</code> 接口（Anthropic 使用内置清单）。</p>
+                    <p style="font-size: 12px; color: #666; margin-top: 5px;">多个模型用 <code>;</code> 分隔。自动获取会按所选协议查询上游，也可手动填写。</p>
                     <div id="addFetchModelsResult" style="margin-top: 8px; font-size: 12px;"></div>
                 </div>
                 <div class="form-group">
-                    <label>API 格式</label>
-                    <select name="is_openai_format" style="padding: 10px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; width: 100%;">
-                        <option value="false">Anthropic 格式</option>
-                        <option value="true">OpenAI 格式</option>
+                    <label>上游协议</label>
+                    <select aria-label="上游协议" onchange="ClientAccess.fill(this.form)" name="is_openai_format" style="padding: 10px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; width: 100%;">
+                        <optgroup label="兼容原有配置">
+                            <option value="false">Anthropic · 兼容模式</option>
+                            <option value="true">OpenAI · 兼容模式</option>
+                        </optgroup>
+                        <optgroup label="固定上游协议">
+                            <option value="messages">Anthropic Messages</option>
+                            <option value="chat">OpenAI Chat Completions</option>
+                            <option value="responses">OpenAI Responses</option>
+                            <option value="gemini">Gemini 原生</option>
+                        </optgroup>
                     </select>
-                    <p style="font-size: 12px; color: #666; margin-top: 5px;">选择该厂商使用的 API 格式</p>
+                    <p class="protocol-note"></p>
+                    <label>能力限制（不勾选则沿用默认行为）</label>
+                    <div class="protocol-options">
+                        <label><input type="checkbox" name="text_only">仅文本</label>
+                        <label><input type="checkbox" name="no_tools">不支持工具</label>
+                        <label><input type="checkbox" name="no_stream">不支持流式</label>
+                    </div>
+                    <p class="protocol-note">请求超出限制时会跳过该供应商，按映射顺序尝试备用目标。</p>
                 </div>
                 <div class="form-group">
                     <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
@@ -427,16 +445,31 @@
                         <input type="text" name="model" id="editModel" required placeholder="claude-sonnet-4-5" style="flex: 1;">
                         <button type="button" class="btn-primary" onclick="fetchProviderModels()" style="white-space: nowrap;">自动获取</button>
                     </div>
-                    <p style="font-size: 12px; color: #666; margin-top: 5px;">支持多个模型，用 <code>;</code> 分割。点击"自动获取"会调用 provider 的 <code>/v1/models</code> 接口（Anthropic 使用内置清单）。</p>
+                    <p style="font-size: 12px; color: #666; margin-top: 5px;">多个模型用 <code>;</code> 分隔。自动获取会按所选协议查询上游，也可手动填写。</p>
                     <div id="fetchModelsResult" style="margin-top: 8px; font-size: 12px;"></div>
                 </div>
                 <div class="form-group">
-                    <label>API 格式</label>
-                    <select name="is_openai_format" id="editIsOpenAIFormat" style="padding: 10px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; width: 100%;">
-                        <option value="false">Anthropic 格式</option>
-                        <option value="true">OpenAI 格式</option>
+                    <label>上游协议</label>
+                    <select aria-label="上游协议" onchange="ClientAccess.fill(this.form)" name="is_openai_format" id="editIsOpenAIFormat" style="padding: 10px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; width: 100%;">
+                        <optgroup label="兼容原有配置">
+                            <option value="false">Anthropic · 兼容模式</option>
+                            <option value="true">OpenAI · 兼容模式</option>
+                        </optgroup>
+                        <optgroup label="固定上游协议">
+                            <option value="messages">Anthropic Messages</option>
+                            <option value="chat">OpenAI Chat Completions</option>
+                            <option value="responses">OpenAI Responses</option>
+                            <option value="gemini">Gemini 原生</option>
+                        </optgroup>
                     </select>
-                    <p style="font-size: 12px; color: #666; margin-top: 5px;">选择该厂商使用的 API 格式</p>
+                    <p class="protocol-note"></p>
+                    <label>能力限制（不勾选则沿用默认行为）</label>
+                    <div class="protocol-options">
+                        <label><input type="checkbox" name="text_only">仅文本</label>
+                        <label><input type="checkbox" name="no_tools">不支持工具</label>
+                        <label><input type="checkbox" name="no_stream">不支持流式</label>
+                    </div>
+                    <p class="protocol-note">请求超出限制时会跳过该供应商，按映射顺序尝试备用目标。</p>
                 </div>
                 <div class="form-group">
                     <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
@@ -544,7 +577,8 @@
                     <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center;">
                         <select id="editKeyProviderType" style="padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; flex: 0 0 auto; max-width: 100%;">
                             <option value="anthropic">Anthropic 接口</option>
-                            <option value="openai">OpenAI 接口</option>
+                            <option value="openai">OpenAI Chat</option>
+                            <option value="responses">OpenAI Responses</option>
                         </select>
                         <select id="editKeyTestModel" style="padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; flex: 1 1 220px; min-width: 0; max-width: 100%;">
                         </select>
@@ -585,6 +619,7 @@
     </div>
 
     <script src="/static/routing.js"></script>
+    <script src="/static/client-access.js"></script>
     <script src="/static/provider-tools.js"></script>
     <script>
         setInterval(refreshHealth, 5000);
@@ -1758,7 +1793,7 @@
         //   第一行：模型 chip 列表 (xxx,xxx+6)
         //   第二行：格式 Anthropic / OpenAI
         function renderModelFormatStat(p) {
-            const format = p.is_openai_format ? 'OpenAI' : 'Anthropic';
+            const format = escapeHtml(ClientAccess.format(p));
             return `
                 <div class="model-format-block">
                     <div class="model-format-row model-format-models">
@@ -1939,6 +1974,7 @@
         }
 
         function showAddModal() {
+            ClientAccess.fill(document.getElementById('addForm'));
             document.getElementById('addModal').classList.add('show');
         }
 
@@ -1967,7 +2003,7 @@
             document.getElementById('editBaseUrl').value = provider.base_url;
             document.getElementById('editApiKey').value = ''; // 不返回API Key，保持为空
             document.getElementById('editModel').value = provider.model;
-            document.getElementById('editIsOpenAIFormat').value = provider.is_openai_format ? 'true' : 'false';
+            ClientAccess.fill(document.getElementById('editForm'),provider);
             document.getElementById('editIsActive').checked = provider.is_active;
 
             populateProviderTestModelDropdown(provider.model);
@@ -1984,7 +2020,7 @@
                 return;
             }
             sel.disabled = false;
-            sel.innerHTML = models.map(m => `<option value="${m}">${m}</option>`).join('');
+            sel.replaceChildren(...models.map(m => new Option(m,m)));
         }
 
         async function testProvider() {
@@ -1993,8 +2029,7 @@
             const testModelSel = document.getElementById('editProviderTestModel');
             const testModel = testModelSel.disabled ? '' : testModelSel.value;
             // 实时读下拉值，不依赖保存后的 DB 配置 —— 用户切换下拉后立即影响本次测试
-            const formatSel = document.getElementById('editIsOpenAIFormat');
-            const isOpenAIFormat = formatSel ? formatSel.value === 'true' : null;
+            const {upstream_protocol,is_openai_format}=ClientAccess.settings(document.getElementById('editForm'));
 
             if (!baseUrl) {
                 showTestResult('请先填写 Base URL', false);
@@ -2007,8 +2042,7 @@
 
             showTestResult('正在测试连接 (model=' + testModel + ')...', 'info');
 
-            const body = { model: testModel };
-            if (isOpenAIFormat !== null) body.is_openai_format = isOpenAIFormat;
+            const body = { model:testModel, upstream_protocol, is_openai_format };
 
             try {
                 const res = await fetch(`/api/providers/${id}/test`, {
@@ -2051,7 +2085,8 @@
             resultEl.innerHTML = '<span style="color: #666;">正在获取模型列表...</span>';
 
             try {
-                const res = await fetch(`/api/providers/${providerId}/fetch-models`, { method: 'POST' });
+                const res = await fetch(`/api/providers/${providerId}/fetch-models`, { method:'POST',headers:{'Content-Type':'application/json'},
+                    body: JSON.stringify({upstream_protocol:ClientAccess.settings(document.getElementById('editForm')).upstream_protocol}) });
                 if (!res.ok) {
                     const data = await res.json().catch(() => ({}));
                     alert('获取失败: ' + (data.error || '未知错误'));
@@ -2060,6 +2095,7 @@
                 }
                 const data = await res.json();
                 document.getElementById('editModel').value = data.models;
+                populateProviderTestModelDropdown(data.models);
                 resultEl.innerHTML = `<span style="color: #38a169;">已获取 ${data.count} 个模型，请检查后保存</span>`;
             } catch (err) {
                 resultEl.innerHTML = `<span style="color: #c53030;">请求失败: ${err.message}</span>`;
@@ -2069,7 +2105,7 @@
         async function fetchModelsForAdd() {
             const baseURL = document.querySelector('#addForm [name="base_url"]').value.trim();
             const apiKey = document.querySelector('#addForm [name="api_key"]').value.trim();
-            const isOpenAIFormat = document.querySelector('#addForm [name="is_openai_format"]').value === 'true';
+            const {upstream_protocol,is_openai_format}=ClientAccess.settings(document.getElementById('addForm'));
             const resultEl = document.getElementById('addFetchModelsResult');
 
             if (!baseURL) {
@@ -2083,7 +2119,7 @@
                 const res = await fetch('/api/providers/fetch-models', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ base_url: baseURL, api_key: apiKey, is_openai_format: isOpenAIFormat }),
+                    body: JSON.stringify({ base_url: baseURL, api_key: apiKey, is_openai_format, upstream_protocol }),
                 });
                 if (!res.ok) {
                     const data = await res.json().catch(() => ({}));
@@ -2180,8 +2216,7 @@
                 base_url: formData.get('base_url'),
                 api_key: formData.get('api_key'),
                 model: formData.get('model').trim(),
-                is_openai_format: formData.get('is_openai_format') === 'true',
-                preferred_api: formData.get('is_openai_format') === 'false' ? 'messages' : (e.target.dataset.protocol === 'responses' ? 'responses' : 'chat'),
+                ...ClientAccess.settings(e.target),
                 is_active: document.querySelector('#addIsActive').checked
             };
 
@@ -2215,7 +2250,7 @@
                 base_url: formData.get('base_url'),
                 api_key: formData.get('api_key'),
                 model: formData.get('model').trim(),
-                is_openai_format: formData.get('is_openai_format') === 'true',
+                ...ClientAccess.settings(e.target),
                 is_active: document.querySelector('#editIsActive').checked,
                 created_at: providers.find(p => p.id === id)?.created_at || new Date().toISOString()
             };

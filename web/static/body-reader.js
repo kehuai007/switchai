@@ -51,11 +51,39 @@ const BodyReader = (() => {
         return { role: 'error', parts: [part('error', description, error?.code || error?.type)] };
     }
 
+    function geminiTurn(turn, role) {
+        const parts = [];
+        for (const item of list(turn?.parts)) {
+            if (item?.inlineData) {
+                const {mimeType, data} = item.inlineData;
+                parts.push(part('image', {source:{type:'base64',media_type:mimeType,data}}));
+            } else if (item?.fileData) {
+                parts.push(part('image',{source:{type:'url',url:item.fileData.fileUri}}));
+            } else if (item?.functionCall) {
+                parts.push(part('call',item.functionCall.args,item.functionCall.name));
+            } else if (item?.functionResponse) {
+                const r = item.functionResponse;
+                parts.push(part('result',r.response,r.name),...geminiTurn(r,'tool').parts);
+                role = 'tool';
+            } else if (item?.text) parts.push(part(item.thought ? 'thinking':'text',item.text));
+        }
+        return {role,parts};
+    }
+
     function readJSON(data, request, result) {
         if (!data || typeof data !== 'object') return;
         const add = (m, role) => result.messages.push(message(m, role));
         if (data.error || data.type === 'error') {
             result.messages.push(errorMessage(data.error || data));
+        } else if (request && Array.isArray(data.contents)) {
+            if (data.systemInstruction) result.messages.push(geminiTurn(data.systemInstruction,'system'));
+            for (const turn of data.contents) result.messages.push(geminiTurn(turn,turn.role==='model'?'assistant':'user'));
+            result.tools = list(data.tools).flatMap(t=>list(t.functionDeclarations));
+        } else if (!request && Array.isArray(data.candidates)) {
+            for (const c of data.candidates) {
+                result.messages.push(geminiTurn(c.content,'assistant'));
+                result.finish ||= text(c.finishReason);
+            }
         } else if (request) {
             if (data.system) add({ content: data.system }, 'system');
             if (data.instructions) add(data.instructions, 'system');

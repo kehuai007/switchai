@@ -49,6 +49,11 @@ func sendUpstream(req *http.Request, a *proxyAttempt) (*http.Response, error) {
 		}
 		cancel(context.Canceled)
 	}
+	// Provider-specific headers such as X-Goog-Api-Key must not be
+	// forwarded to a redirect destination. Keep the shared transport.
+	if a != nil && a.provider != nil && a.provider.UpstreamProtocol != "" {
+		client = &http.Client{Transport: client.Transport, Timeout: client.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
 	resp, err := client.Do(req.WithContext(ctx))
 	if header != nil {
 		header.Stop()

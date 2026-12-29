@@ -2,6 +2,7 @@ const ProviderTools = (() => {
     const presets = {
         messages: {name:'Anthropic Messages',path:'/v1/messages',example:{max_tokens:256,messages:[{role:'user',content:'你好'}]}},
         chat: {name:'OpenAI Chat',path:'/v1/chat/completions',example:{messages:[{role:'user',content:'你好'}]}},
+        gemini: {name:'Gemini 原生',path:'/v1/messages',example:{max_tokens:256,messages:[{role:'user',content:'你好'}]}},
         responses: {name:'OpenAI Responses',path:'/v1/responses',example:{input:'你好'}}
     };
     async function api(path,body,method){
@@ -223,8 +224,8 @@ const ProviderTools = (() => {
 
     function templates(){
         const form=dialog('接入模板',`
-            <label>客户端协议<select name="protocol"><option value="messages">Anthropic Messages</option>
-                <option value="chat">OpenAI Chat</option><option value="responses">OpenAI Responses</option></select></label>
+            <label>上游协议<select name="protocol"><option value="messages">Anthropic Messages</option>
+                <option value="chat">OpenAI Chat</option><option value="responses">OpenAI Responses</option><option value="gemini">Gemini 原生</option></select></label>
             <p class="preset-description"></p><pre></pre>
             <p>示例使用环境变量和模型别名。选择后会预填供应商的 API 格式，请自行填写实际桥接地址、模型和密钥。</p>
             <div class="insight-actions"><button type="button" class="btn-neutral" id="exportTemplates">导出供应商</button>
@@ -234,16 +235,16 @@ const ProviderTools = (() => {
             const selected=f.elements.protocol.value;
             const add=document.getElementById('addForm');
             add.reset();
-            add.dataset.protocol=selected;
-            add.elements.is_openai_format.value=String(selected!=='messages');
+            add.elements.is_openai_format.value=selected;
+            if(selected==='gemini')add.elements.base_url.value='https://generativelanguage.googleapis.com';
             add.elements.name.value=presets[selected].name;
             showAddModal();
         });
         const protocol=form.elements.protocol;
         protocol.onchange=()=>{
             const key=protocol.value,preset=presets[key];
-            form.querySelector('.preset-description').textContent=key==='responses'?'需上游原生支持 Responses，保留 input 与工具调用结构。':'将按对应格式建立上游配置。';
-            const auth=key==='messages'?'-H "x-api-key: $SWITCHAI_KEY" -H "anthropic-version: 2023-06-01"':'-H "Authorization: Bearer $SWITCHAI_KEY"';
+            form.querySelector('.preset-description').textContent=key==='gemini'?'客户端使用 Messages，由网关转为 Gemini 原生协议。':'以下示例通过 SwitchAI 调用模型别名。';
+            const auth=(key==='messages'||key==='gemini')?'-H "x-api-key: $SWITCHAI_KEY" -H "anthropic-version: 2023-06-01"':'-H "Authorization: Bearer $SWITCHAI_KEY"';
             form.querySelector('pre').textContent=`curl "$SWITCHAI_URL${preset.path}" \\\n  ${auth} \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({model:'模型别名',...preset.example})}'`;
         };
         protocol.onchange();
@@ -277,7 +278,7 @@ const ProviderTools = (() => {
     function showPreview(items){
         const form=dialog('导入预览',`<p>冲突项已跳过。新供应商默认停用且不含密钥，现有路由保持不变。</p>
             ${items.map(({template:t,conflict},i)=>`<label class="import-entry"><input type="checkbox" value="${i}" ${conflict?'disabled':'checked'}>
-            <span>${escapeHtml(t.name)} · ${presets[t.protocol].name}
+            <span>${escapeHtml(t.name)} · ${presets[t.protocol].name}${t.upstream_protocol?"":"（兼容模式）"}
             ${conflict?'<b class="warn">存在冲突</b>':''}<small>${escapeHtml(t.base_url)}</small>
             <small>${escapeHtml(t.model)}</small></span></label>`).join('')}`,'导入所选项',async f=>{
             const selected=[...f.querySelectorAll('input:checked:not(:disabled)')].map(el=>items[Number(el.value)].template);

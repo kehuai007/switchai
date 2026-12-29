@@ -620,6 +620,10 @@ func addProvider(c *gin.Context) {
 		return
 	}
 	p := body.Provider
+	if err := p.NormalizeProtocol(); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
 	p.QuotaPath = ""
 	p.DeepSeek = config.DeepSeekSettings{}
 	p.ID = uuid.New().String()
@@ -636,12 +640,14 @@ func addProvider(c *gin.Context) {
 
 func updateProvider(c *gin.Context) {
 	var body struct {
-		Name    *string `json:"name"`
-		BaseURL *string `json:"base_url"`
-		APIKey  string  `json:"api_key"`
-		Model   *string `json:"model"`
-		OpenAI  *bool   `json:"is_openai_format"`
-		Active  *bool   `json:"is_active"`
+		Name             *string                      `json:"name"`
+		BaseURL          *string                      `json:"base_url"`
+		APIKey           string                       `json:"api_key"`
+		Model            *string                      `json:"model"`
+		OpenAI           *bool                        `json:"is_openai_format"`
+		UpstreamProtocol *string                      `json:"upstream_protocol"`
+		Capabilities     *config.ProviderCapabilities `json:"capabilities"`
+		Active           *bool                        `json:"is_active"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
@@ -652,6 +658,13 @@ func updateProvider(c *gin.Context) {
 	changedActive := false
 	p, err := config.GetConfig().EditProvider(id, func(p *config.Provider) {
 		changedConnection = body.APIKey != "" || body.BaseURL != nil && *body.BaseURL != p.BaseURL || body.OpenAI != nil && *body.OpenAI != p.IsOpenAIFormat
+		if body.UpstreamProtocol != nil {
+			changedConnection = changedConnection || p.UpstreamProtocol != *body.UpstreamProtocol
+			p.UpstreamProtocol = *body.UpstreamProtocol
+		}
+		if body.Capabilities != nil {
+			p.Capabilities = *body.Capabilities
+		}
 		if body.Name != nil {
 			p.Name = *body.Name
 		}
@@ -676,6 +689,10 @@ func updateProvider(c *gin.Context) {
 			p.IsActive = *body.Active
 		}
 	})
+	if errors.Is(err, config.ErrProtocol) {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
 	if errors.Is(err, config.ErrProviderNotFound) {
 		c.JSON(404, gin.H{"error": err.Error()})
 		return
@@ -868,14 +885,15 @@ func probeProvider(c *gin.Context) {
 	if prefix, _, found := strings.Cut(path, "/v1/"); found {
 		path = prefix + "/v1"
 	}
-	target := config.Provider{BaseURL: origin.String() + path, IsOpenAIFormat: p.IsOpenAIFormat}
+	target := *p
+	target.BaseURL = origin.String() + path
 	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, target.ChatEndpointURL(), strings.NewReader("{}"))
 	if err != nil {
 		c.JSON(400, gin.H{"error": "上游地址无效"})
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if !p.IsOpenAIFormat {
+	if p.Protocol("") == config.Messages {
 		req.Header.Set("Anthropic-Version", "2023-06-01")
 	}
 	cl := http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -889,7 +907,7 @@ func probeProvider(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
-var connectionTestClient = &http.Client{Timeout: 5 * time.Minute}
+var connectionTestClient = &http.Client{Timeout: 5 * time.Minute, CheckRedirect: noRedirect}
 
 // testProvider 测试提供商连接。
 func testProvider(c *gin.Context) {
@@ -903,20 +921,25 @@ func testProvider(c *gin.Context) {
 		return
 	}
 
-	// 解析请求体：可选的 model + is_openai_format 字段。
-	// model：前端让用户在 supported_models 列表里挑一个来测试。
-	// is_openai_format：前端实时读"API 格式"下拉框的值，覆盖 DB 里的 provider.IsOpenAIFormat；
-	// 用户切换下拉后立即影响本次测试，不必先保存。
+	// The editor can preview a protocol change without modifying the saved provider.
 	var body struct {
-		Model          string `json:"model"`
-		IsOpenAIFormat *bool  `json:"is_openai_format,omitempty"`
+		Model            string  `json:"model"`
+		IsOpenAIFormat   *bool   `json:"is_openai_format"`
+		UpstreamProtocol *string `json:"upstream_protocol"`
 	}
-	_ = c.ShouldBindJSON(&body) // body 可为空
-
-	// 测试时用的协议格式：请求体显式传了就用请求体的，否则回落到 provider DB 里的值
-	isOpenAIFormat := provider.IsOpenAIFormat
+	if err := c.ShouldBindJSON(&body); err != nil && err != io.EOF {
+		c.JSON(400, gin.H{"error": "invalid protocol test"})
+		return
+	}
 	if body.IsOpenAIFormat != nil {
-		isOpenAIFormat = *body.IsOpenAIFormat
+		provider.IsOpenAIFormat = *body.IsOpenAIFormat
+	}
+	if body.UpstreamProtocol != nil {
+		provider.UpstreamProtocol = *body.UpstreamProtocol
+	}
+	if err := provider.NormalizeProtocol(); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
 	}
 
 	// 确定测试用的模型：优先用请求体里的 model，否则从支持的模型里取第一个。
@@ -935,50 +958,15 @@ func testProvider(c *gin.Context) {
 		return
 	}
 
-	log.Printf("🔍 testProvider: id=%s, name=%s, baseURL=%s, isOpenAI=%v, testModel=%s",
-		id, provider.Name, provider.BaseURL, isOpenAIFormat, testModel)
-
-	// 根据提供商格式构建测试请求
-	var reqBody []byte
-	var targetURL string
-
-	if isOpenAIFormat {
-		// OpenAI 格式
-		openAIReq := map[string]interface{}{
-			"model": testModel,
-			"messages": []map[string]interface{}{
-				{"role": "user", "content": "你是什么模型"},
-			},
-			// 测试只是要确认连通+看到完整回复；OpenAI 新模型只认 max_completion_tokens。
-			"max_completion_tokens": 256,
-		}
-		reqBody, _ = json.Marshal(openAIReq)
-		targetURL = config.BuildProviderURL(provider.BaseURL, "/chat/completions")
-		log.Printf("🔗 OpenAI format, targetURL: %s", targetURL)
-	} else {
-		// Claude 格式
-		claudeReq := map[string]interface{}{
-			"model": testModel,
-			"messages": []map[string]interface{}{
-				{"role": "user", "content": "你是什么模型"},
-			},
-			"max_tokens": 256,
-		}
-		reqBody, _ = json.Marshal(claudeReq)
-		targetURL = config.BuildProviderURL(provider.BaseURL, "/messages")
-		log.Printf("🔗 Claude format, targetURL: %s", targetURL)
-	}
-
+	reqBody := testPayload(provider.Protocol(""), testModel)
+	targetURL := provider.Endpoint("/v1/messages", testModel, false)
 	sendTestRequest := func(payload []byte) (*http.Response, []byte, error) {
 		r, err := http.NewRequest("POST", targetURL, bytes.NewReader(payload))
 		if err != nil {
 			return nil, nil, err
 		}
-		r.Header.Set("Authorization", "Bearer "+provider.APIKey)
+		providerCredentials(r, provider)
 		r.Header.Set("Content-Type", "application/json")
-		if !isOpenAIFormat {
-			r.Header.Set("anthropic-version", "2023-06-01")
-		}
 		resp, err := connectionTestClient.Do(r)
 		if err != nil {
 			return nil, nil, err
@@ -1017,32 +1005,7 @@ func testProvider(c *gin.Context) {
 	log.Printf("📥 testProvider: response status=%d, body=%s", resp.StatusCode, string(respBody[:maxLen]))
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		// 解析响应，提取 AI 的回复内容
-		var aiReply string
-		if provider.IsOpenAIFormat {
-			// OpenAI 格式响应
-			var openaiResp struct {
-				Choices []struct {
-					Message struct {
-						Content string `json:"content"`
-					} `json:"message"`
-				} `json:"choices"`
-			}
-			if json.Unmarshal(respBody, &openaiResp) == nil && len(openaiResp.Choices) > 0 {
-				aiReply = openaiResp.Choices[0].Message.Content
-			}
-		} else {
-			// Claude 格式响应
-			var claudeResp struct {
-				Content []struct {
-					Text string `json:"text"`
-				} `json:"content"`
-			}
-			if json.Unmarshal(respBody, &claudeResp) == nil && len(claudeResp.Content) > 0 {
-				aiReply = claudeResp.Content[0].Text
-			}
-		}
-
+		aiReply := testReply(respBody)
 		c.JSON(http.StatusOK, gin.H{
 			"success":  true,
 			"status":   resp.StatusCode,
@@ -1081,7 +1044,7 @@ func testServerKey(c *gin.Context) {
 	}
 
 	// 根据选择的格式确定使用哪个提供商进行测试
-	isOpenAIFormat := req.ProviderType == "openai"
+	isOpenAIFormat := req.ProviderType == "openai" || req.ProviderType == config.Responses
 
 	cfg := config.GetConfig()
 
@@ -1106,29 +1069,16 @@ func testServerKey(c *gin.Context) {
 	// 获取本服务地址
 	baseURL := "http://" + c.Request.Host
 
-	// 按真实客户端的方式发送：用 user_model 作为请求体 model，代理会根据该 key 的映射把它替换成 provider_model 并转发。
-	if isOpenAIFormat {
-		openAIReq := map[string]interface{}{
-			"model": req.UserModel,
-			"messages": []map[string]interface{}{
-				{"role": "user", "content": "你是什么模型"},
-			},
-			// OpenAI 新模型只认 max_completion_tokens；走代理时 A→O/O→A 会再做协议转换。
-			"max_completion_tokens": 256,
-		}
-		reqBody, _ = json.Marshal(openAIReq)
+	protocol := config.Messages
+	targetURL = baseURL + "/v1/messages"
+	if req.ProviderType == config.Responses {
+		protocol = config.Responses
+		targetURL = baseURL + "/v1/responses"
+	} else if isOpenAIFormat {
+		protocol = config.Chat
 		targetURL = baseURL + "/v1/chat/completions"
-	} else {
-		claudeReq := map[string]interface{}{
-			"model": req.UserModel,
-			"messages": []map[string]interface{}{
-				{"role": "user", "content": "你是什么模型"},
-			},
-			"max_tokens": 256,
-		}
-		reqBody, _ = json.Marshal(claudeReq)
-		targetURL = baseURL + "/v1/messages"
 	}
+	reqBody = testPayload(protocol, req.UserModel)
 
 	log.Printf("🔗 Test request URL: %s", targetURL)
 	log.Printf("📤 Test request body: %s", string(reqBody))
@@ -1158,30 +1108,7 @@ func testServerKey(c *gin.Context) {
 	log.Printf("📥 Test response - Status: %d, Body: %s", resp.StatusCode, string(respBody))
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		var aiReply string
-		// 根据选择的格式解析响应
-		if isOpenAIFormat {
-			var openaiResp struct {
-				Choices []struct {
-					Message struct {
-						Content string `json:"content"`
-					} `json:"message"`
-				} `json:"choices"`
-			}
-			if json.Unmarshal(respBody, &openaiResp) == nil && len(openaiResp.Choices) > 0 {
-				aiReply = openaiResp.Choices[0].Message.Content
-			}
-		} else {
-			var claudeResp struct {
-				Content []struct {
-					Text string `json:"text"`
-				} `json:"content"`
-			}
-			if json.Unmarshal(respBody, &claudeResp) == nil && len(claudeResp.Content) > 0 {
-				aiReply = claudeResp.Content[0].Text
-			}
-		}
-
+		aiReply := testReply(respBody)
 		log.Printf("✅ Server-key test successful via provider: %s", provider.Name)
 		c.JSON(http.StatusOK, gin.H{
 			"success":      true,
@@ -1450,7 +1377,21 @@ func fetchProviderModels(c *gin.Context) {
 		return
 	}
 
-	models, err := resolveModels(provider.BaseURL, provider.APIKey)
+	var body struct {
+		Protocol *string `json:"upstream_protocol"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil && err != io.EOF {
+		c.JSON(400, gin.H{"error": "invalid protocol"})
+		return
+	}
+	if body.Protocol != nil {
+		provider.UpstreamProtocol = *body.Protocol
+	}
+	if err := provider.NormalizeProtocol(); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	models, err := providerModels(provider)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -1463,9 +1404,10 @@ func fetchProviderModels(c *gin.Context) {
 // body: { base_url, api_key, is_openai_format }
 func fetchModelsByCredentials(c *gin.Context) {
 	var req struct {
-		BaseURL        string `json:"base_url"`
-		APIKey         string `json:"api_key"`
-		IsOpenAIFormat bool   `json:"is_openai_format"`
+		BaseURL          string `json:"base_url"`
+		APIKey           string `json:"api_key"`
+		IsOpenAIFormat   bool   `json:"is_openai_format"`
+		UpstreamProtocol string `json:"upstream_protocol"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -1476,7 +1418,12 @@ func fetchModelsByCredentials(c *gin.Context) {
 		return
 	}
 
-	models, err := resolveModels(req.BaseURL, req.APIKey)
+	p := &config.Provider{BaseURL: req.BaseURL, APIKey: req.APIKey, IsOpenAIFormat: req.IsOpenAIFormat, UpstreamProtocol: req.UpstreamProtocol}
+	if err := p.NormalizeProtocol(); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	models, err := providerModels(p)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return

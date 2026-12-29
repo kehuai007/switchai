@@ -1,13 +1,13 @@
 # SwitchAI - Claude / OpenAI API 聚合网关
 
-一个本地多提供商 API 聚合网关服务，支持 Anthropic Claude 与 OpenAI 两种协议互通、模型路由、Token 统计、请求历史、配额监控、2FA 等功能，提供统一的本地端点给 VSCode Claude Code 或其他客户端使用。
+一个本地多提供商 API 聚合网关服务，支持 Anthropic Messages、OpenAI Chat、Responses 和 Gemini 原生上游、模型路由、Token 统计、请求历史、配额监控、2FA 等功能，提供统一的本地端点给 VSCode Claude Code 或其他客户端使用。
 
 ## 功能特性
 
 ### 核心代理
 - 🔄 **多提供商管理**：在 Web 界面集中配置多个上游 API（不同 BaseURL / API Key / 模型 / 协议）
 - 🎯 **模型路由 / 映射**：为每个服务器密钥声明独立的 `user_model → provider_model` 映射表，支持 OpenAI 兼容的 `GET /v1/models` 网关
-- 🔁 **格式自动转换**：Anthropic Claude 与 OpenAI Chat Completions 请求 / 响应双向自动转换，覆盖流式（SSE）与非流式
+- 🔁 **格式自动转换**：支持 Codex 转 Chat 或 Messages、Claude Code 转 Chat、Responses 或 Gemini，覆盖流式（SSE）与非流式
 - 🛡️ **重试机制**：500 / 429 / 529 + `overloaded_error` / `rate_limit_error` / 含 `try again` / `high traffic` / `overloaded` / `负载较高` 的错误自动重试（最多 3 次，递增延迟）
 - 🗜️ **解压透传**：自动处理 `gzip` / `deflate` / `zlib` / `br` 压缩响应
 
@@ -195,14 +195,16 @@ sudo ./switchai-linux-amd64 -uninstall
 
 ### 接入模板和配置迁移
 
-管理概览 → API 提供商 → 接入模板。选择 Anthropic Messages、OpenAI Chat 或 OpenAI Responses 可以查看请求示例并预填 API 格式。示例使用环境变量 `SWITCHAI_URL`、`SWITCHAI_KEY` 和模型别名。Responses 要求上游原生支持 `/v1/responses`。模板偏好仅用于接入与导出，现有 `is_openai_format`、主备列表和图片转换规则保持不变。
+管理概览 → API 提供商 → 接入模板。选择 Anthropic Messages、OpenAI Chat、OpenAI Responses 或 Gemini 原生，查看请求示例并预填上游协议。示例使用 `SWITCHAI_URL`、`SWITCHAI_KEY` 和模型别名。
 
-导出 JSON 只包含版本、名称、协议、地址和模型清单，剔除地址中的登录信息、查询参数和片段。文件可能含内网地址，分享前请复核。导入先预览，跳过同名或接入配置重复的条目，可取消或选择部分导入。最多 100 条、1 MiB。新供应商默认停用且无密钥，需自行填好密钥后启用。导入不会更改现有密钥和模型映射。
+旧配置与旧版模板未设置 `upstream_protocol`，继续按 `is_openai_format` 路由。`preferred_api` 只保留模板偏好。要让只支持 Chat 的旧桥接接收 Codex 请求，请在「编辑 → 上游协议」中明确选择 OpenAI Chat Completions。改回原兼容模式即可恢复原路由。
+
+导出 JSON 只包含版本、名称、协议、能力限制、地址和模型清单，剔除地址中的登录信息、查询参数和片段。文件可能含内网地址，分享前请复核。导入先预览，跳过同名或接入配置重复的条目，可取消或选择部分导入。最多 100 条、1 MiB。新供应商默认停用且无密钥，需自行填好密钥后启用。导入不会更改现有密钥和模型映射。
 
 ### 连接测试与转发超时
 
-- 供应商卡片上的「检测地址」根据已保存的 API 格式发送一次 POST。OpenAI 使用 `/v1/chat/completions`，Anthropic 使用 `/v1/messages` 并带上 `anthropic-version: 2023-06-01`。保留桥接路径前缀，已有 `/v1` 时不会重复添加。
-- 检测只发送空 JSON `{}`，不带密钥、模型、提示词、查询参数或登录信息，最多等待 5 秒，不跟随重定向，不改变健康统计。HTTP 401 / 403 可能表示需要认证，400 / 422 可能是空请求触发了参数校验。404 时请核对路径和协议。即使返回 200，也要通过「编辑 → 测试模型」验证真实调用。模型和密钥测试单次 HTTP 请求最多等待 5 分钟。
+- 供应商卡片上的「检测地址」根据已保存的 API 格式发送一次 POST。Chat 使用 `/v1/chat/completions`，Messages 使用 `/v1/messages`，固定 Responses 使用 `/v1/responses`，Gemini 使用首个模型的 `:generateContent` 路径。保留桥接路径前缀，已有 `/v1` 时不会重复添加。
+- 检测只发送空 JSON `{}`，请求体不含模型或提示词，也不带密钥、查询参数或登录信息，最多等待 5 秒，不跟随重定向，不改变健康统计。HTTP 401 / 403 可能表示需要认证，400 / 422 可能是空请求触发了参数校验。404 时请核对路径和协议。即使返回 200，也要通过「编辑 → 测试模型」验证真实调用。模型和密钥测试单次 HTTP 请求最多等待 5 分钟。
 - 网关默认每个目标最多尝试 3 次，保留原有网络错误、过载和参数兼容重试。每次向上游发完请求后最多等待 30 分钟接收响应头，单次读取最多空闲 180 秒，默认不限制整次请求时长。客户端或中间代理仍可能提前断开。
 - 在「编辑服务器密钥 → 模型映射 → 路由策略」中可为单条映射设置预算。尝试次数含首次发送，跳过的候选不计次。总时长覆盖重试等待、切换和响应读取。填 0 或留空沿用默认。
 
@@ -253,14 +255,29 @@ SwitchAI 在 `user_model` 与 `provider_model` 之间建立解耦：
 
 ## 协议转换
 
-| 客户端请求格式 | 上游 provider 格式 | 行为 |
-| --- | --- | --- |
-| Anthropic (`/v1/messages`) | Anthropic | 直接转发 |
-| OpenAI (`/v1/chat/completions`) | OpenAI | 直接转发 |
-| Anthropic | OpenAI | 请求 Claude→OpenAI，SSE 与非流式响应均转为 Claude 形态 |
-| OpenAI | Anthropic | 请求 OpenAI→Anthropic，响应转为 OpenAI 形态 |
+每个供应商可指定上游协议。下表中的「跳过」表示不向该目标发请求，有备用时继续检查队列。
 
-格式判断完全由 provider 的 `is_openai_format` 配置字段决定；上游是否暴露 `/v1/models` 由实际部署决定，不由客户端假设。
+| 上游设置 | Claude Messages 入站 | OpenAI Chat 入站 | Codex Responses 入站 | Messages 计数 |
+| --- | --- | --- | --- | --- |
+| Anthropic 兼容模式 | 原生 | 转 Messages | 跳过 | 原生 |
+| OpenAI 兼容模式 | 转 Chat | 原生 | 原生 | 跳过 |
+| `messages` | 原生 | 转 Messages | 转 Messages | 原生 |
+| `chat` | 转 Chat | 原生 | 转 Chat | 跳过 |
+| `responses` | 转 Responses | 跳过 | 原生 | 跳过 |
+| `gemini` | 转 Gemini | 跳过 | 跳过 | 跳过 |
+
+- **协议与认证**　兼容模式沿用原来的 Bearer。固定 Messages 使用 `x-api-key`，Chat 和 Responses 使用 Bearer。Gemini 使用 `x-goog-api-key`，根地址默认补 `/v1beta`，也可显式指定 `/v1` 或 `/v1beta`。流式路径使用 `:streamGenerateContent?alt=sse`。Gemini 目前作为上游接收 Claude 请求。
+- **能力限制**　`capabilities` 下的 `text_only`、`no_tools`、`no_stream` 默认均为 false。勾选后，含图、带工具或流式请求会在对应供应商处跳过，按映射顺序寻找可用目标。请求日志的转发轨迹显示实际协议与跳过原因。
+- **工具与历史**　支持文本、图片、并行函数调用、调用 ID 和结果续传。Codex 的命名空间函数在发出时展开，返回时按本次请求恢复分组。Chat 的工具消息只能放文本，工具结果里的图片随同对应的调用 ID 放在紧随其后的用户消息中。Gemini 带签名的调用通过临时工具 ID 关联，进程内最多保留 1024 条、有效期 1 小时。重启、过期或切换供应商后缺失签名会拒绝该次转换。
+- **边界**　需要服务端状态的 `previous_response_id`、`item_reference`、远端内置工具、加密推理记录等不能转换到普通对话接口。网关会继续寻找能保留原请求的目标。没有可用路径时返回明确错误。原生 Responses 请求仍可完整透传。流式生成开始后遇到异常，不会补发成功事件或重放请求。
+
+### Claude Code 和 Codex 接入
+
+在「管理概览 → API 服务器密钥 → 客户端接入」选择客户端、密钥和模型别名。预览按当前网页地址生成，展示主备协议、图片限制，以及此密钥和别名最近 100 条请求中匹配的客户端版本、状态与成功切换记录。版本来自客户端请求头。预览不发起模型调用，不扫描客户端文件，也不包含服务器密钥。
+
+- **Claude Code**　将预览中的 `env` 合并到 `~/.claude/settings.json`，另将 `ANTHROPIC_AUTH_TOKEN` 环境变量设为所选服务器密钥。Base URL 使用 SwitchAI 根地址。
+- **Codex**　将片段合并到 `~/.codex/config.toml`，另设置 `SWITCHAI_KEY` 环境变量。Base URL 以 `/v1` 结尾。使用 Chat 或 Messages 转换时，预览会勾选 `web_search = "disabled"`，可手动取消。需要内置搜索时请选择支持该工具的原生 Responses 目标。
+- **CC Switch**　可在相应客户端添加自定义直连供应商，分别选择 Messages 或 Responses，使用相同地址、服务器密钥及别名。由 SwitchAI 维护有序主备列表。若通过 CC Switch 本地路由接入，建议只在一层开启故障转移，避免重复请求。
 
 ### 图片与兜底模型
 
@@ -268,8 +285,8 @@ SwitchAI 在 `user_model` 与 `provider_model` 之间建立解耦：
 
 - **主模型只能处理文字**时，建议同时勾选「含图直达兜底」。当前消息、历史消息或工具结果含图时，网关直接把请求交给备用模型。纯文字请求沿用原路由。原有映射默认关闭此选项。
 - **主模型通常能看图**时，单独启用「兜底」即可。网关会识别含图请求的明确拒图错误，包括 HTTP 400、422、200 响应中的错误对象以及流开始时的错误事件。正常回复中的“看不到图片”不会触发第二次调用。流已开始输出后不会重放。
-- Messages 和 Chat 之间可转换 Base64 图片和图片 URL。无法完整转换的图片引用会尝试兼容的备用目标，或返回明确错误。请求日志中可通过响应头中的 `X-Request-Id` 查询各次尝试和切换原因。
-- `POST /v1/responses` 仅转发给 OpenAI 格式的目标，`POST /v1/messages/count_tokens` 仅转发给 Anthropic 格式的目标。计数请求不会被转换为生成请求。
+- Messages、Chat 和 Responses 可传递 Base64 图片和图片 URL。Gemini 使用 `inlineData` 与 `fileData`，链接由上游处理，网关不下载图片。无法完整转换的图片引用会尝试兼容的备用目标，或返回明确错误。请求日志中可通过响应头中的 `X-Request-Id` 查询各次尝试和切换原因。
+- `POST /v1/messages/count_tokens` 只走 Messages 计数端点。计数请求不会被转换为生成请求。
 - `SWITCHAI_MAX_REQUEST_MIB` 控制请求大小，`SWITCHAI_MAX_RESPONSE_MIB` 控制解压后的非流式响应大小与 SSE 单行上限，单位为 MiB，默认均为 64。历史中每个请求体、响应体超过 4 MiB 时仅记大小和省略提示，转发仍使用完整内容。
 
 ## DeepSeek 账户余额
@@ -368,7 +385,8 @@ Authorization: Bearer <provider.APIKey>
 - `GET    /api/providers/health` - 按供应商 ID 返回健康、冷却、近期成功率样本和上一次切换
 - `POST   /api/providers/:id/reachability` - 按供应商协议检测对话接口，返回实际路径、是否收到响应、HTTP 状态和耗时
 - `POST   /api/providers/:id/test` - 用选定模型 + 格式测试连通
-- `POST   /api/providers/fetch-models` - 用 `{base_url, api_key, is_openai_format}` 拉取 `/v1/models`
+- `POST   /api/providers/fetch-models` - 用 `{base_url, api_key, is_openai_format, upstream_protocol}` 按上游协议拉取模型
+- `GET    /api/server-keys/:id/client-preview?client=codex&model=别名` - 只读检查接入配置，客户端可选 `codex` 或 `claude`
 - `POST   /api/providers/:id/fetch-models` - 编辑弹窗中拉取（用已存 provider 凭证）
 - `PUT    /api/providers/:id/quota-block-enabled` - 切换该 provider 的额度拦截开关
 
@@ -433,7 +451,7 @@ Authorization: Bearer <provider.APIKey>
 ### Claude / OpenAI API 代理
 
 - `GET  /v1/models` - 返回该 Bearer key 可见的 active 映射目标
-- `ANY  /v1/*` - 代理所有 chat / messages 请求，按请求格式 + 映射转发到目标 provider
+- `ANY  /v1/*` - 代理 Chat、Messages、Responses 和模型列表请求，按请求格式 + 映射转发到目标 provider
 
 ## 项目结构
 

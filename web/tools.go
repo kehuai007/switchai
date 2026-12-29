@@ -17,6 +17,7 @@ import (
 )
 
 func registerTools(api *gin.RouterGroup) {
+	api.GET("/server-keys/:id/client-preview", clientPreview)
 	api.GET("/stats/insights", getInsights)
 	api.POST("/stats/prices", newPrice)
 	api.POST("/stats/payments", newPayment)
@@ -176,10 +177,12 @@ func refreshBalance(c *gin.Context) {
 // Deliberately narrow export schema. Neither provider credentials, quota
 // paths, gateway keys, mapping IDs nor session fields are serializable here.
 type providerTemplate struct {
-	Name     string `json:"name"`
-	Protocol string `json:"protocol"`
-	BaseURL  string `json:"base_url"`
-	Model    string `json:"model"`
+	UpstreamProtocol string                      `json:"upstream_protocol,omitempty"`
+	Capabilities     config.ProviderCapabilities `json:"capabilities,omitzero"`
+	Name             string                      `json:"name"`
+	Protocol         string                      `json:"protocol"`
+	BaseURL          string                      `json:"base_url"`
+	Model            string                      `json:"model"`
 }
 type templateFile struct {
 	Version   int                `json:"version"`
@@ -217,12 +220,15 @@ func exportTemplates(c *gin.Context) {
 				protocol = "responses"
 			}
 		}
+		if p.UpstreamProtocol != "" {
+			protocol = p.UpstreamProtocol
+		}
 		base := ""
 		if u, err := url.Parse(p.BaseURL); err == nil && u.Host != "" && scrub(u.Path) == u.Path {
 			clean := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, RawPath: u.RawPath}
 			base = scrub(clean.String())
 		}
-		file.Providers = append(file.Providers, providerTemplate{Name: scrub(p.Name), Protocol: protocol, BaseURL: base, Model: scrub(p.Model)})
+		file.Providers = append(file.Providers, providerTemplate{Name: scrub(p.Name), Protocol: protocol, UpstreamProtocol: p.UpstreamProtocol, Capabilities: p.Capabilities, BaseURL: base, Model: scrub(p.Model)})
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(200, file)
@@ -245,12 +251,15 @@ func readTemplates(commit bool) gin.HandlerFunc {
 			u, err := url.Parse(t.BaseURL)
 			if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 				t.Name == "" || len(t.Name) > 200 || t.Model == "" || len(t.Model) > 16384 || len(t.BaseURL) > 2048 ||
-				(t.Protocol != "chat" && t.Protocol != "messages" && t.Protocol != "responses") {
+				(t.Protocol != "chat" && t.Protocol != "messages" && t.Protocol != "responses" && t.Protocol != "gemini") || t.UpstreamProtocol != "" && t.UpstreamProtocol != t.Protocol {
 				c.JSON(400, gin.H{"error": "第 " + strconv.Itoa(i+1) + " 条模板无效，请检查名称、协议、模型及无凭据的地址"})
 				return
 			}
+			if t.Protocol == "gemini" {
+				t.UpstreamProtocol = t.Protocol
+			}
 			file.Providers[i] = t
-			batch = append(batch, config.Provider{Name: t.Name, BaseURL: t.BaseURL, Model: t.Model, PreferredAPI: t.Protocol, IsOpenAIFormat: t.Protocol != "messages"})
+			batch = append(batch, config.Provider{Name: t.Name, BaseURL: t.BaseURL, Model: t.Model, PreferredAPI: t.Protocol, UpstreamProtocol: t.UpstreamProtocol, Capabilities: t.Capabilities, IsOpenAIFormat: t.Protocol == "chat" || t.Protocol == "responses"})
 		}
 		conflicts, err := config.GetConfig().ImportProviders(batch, commit)
 		if errors.Is(err, config.ErrTemplateConflict) {

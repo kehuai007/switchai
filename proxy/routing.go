@@ -23,9 +23,10 @@ import (
 
 // Keep the caller's JSON immutable. Each target gets its own top-level fields.
 type gatewayInput struct {
-	payload map[string]any
-	images  int
-	stream  bool
+	functionNames functionNames
+	payload       map[string]any
+	images        int
+	stream        bool
 }
 
 func decodeJSON(b []byte, v any) error {
@@ -47,6 +48,8 @@ func imageBlocks(content any) int {
 		switch asString(part["type"]) {
 		case "image", "image_url", "input_image":
 			n++
+		case "function_call_output":
+			n += imageBlocks(part["output"])
 		case "tool_result", "message", "":
 			n += imageBlocks(part["content"])
 		}
@@ -71,14 +74,36 @@ func parseInput(b []byte) (*gatewayInput, error) {
 var errImageConversion = errors.New("image cannot be represented by target protocol; use a base64 image with media type or a URL")
 var errEndpoint = errors.New("endpoint not supported by this provider")
 
-func endpointSupported(path string, p *config.Provider) bool {
-	switch path {
-	case "/v1/messages", "/v1/chat/completions":
-		return true
-	case "/v1/messages/count_tokens":
-		return !p.IsOpenAIFormat
-	case "/v1/responses":
-		return p.IsOpenAIFormat
+func endpointSupported(path string, p *config.Provider) bool { return p.SupportsEndpoint(path) }
+
+func (in *gatewayInput) restrictions(p *config.Provider, path string) string {
+	if in == nil || path == "/v1/messages/count_tokens" {
+		return ""
+	}
+	caps := p.Capabilities
+	switch {
+	case caps.TextOnly && in.images > 0:
+		return "text_only"
+	case caps.NoStream && in.stream:
+		return "no_stream"
+	case caps.NoTools && (len(asSlice(in.payload["tools"])) > 0 || containsToolHistory(in.payload["messages"]) || containsToolHistory(in.payload["input"])):
+		return "no_tools"
+	}
+	return ""
+}
+
+func containsToolHistory(raw any) bool {
+	for _, v := range asSlice(raw) {
+		item := asMap(v)
+		if item["role"] == "tool" || item["tool_calls"] != nil || item["type"] == "function_call" || item["type"] == "function_call_output" {
+			return true
+		}
+		for _, part := range asSlice(item["content"]) {
+			switch asMap(part)["type"] {
+			case "tool_use", "tool_result":
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -89,27 +114,55 @@ func prepareBody(in *gatewayInput, path string, p *config.Provider, model string
 	}
 	body := maps.Clone(in.payload)
 	body["model"] = model
-	if path != "/v1/responses" && path != "/v1/messages/count_tokens" {
-		switch {
-		case openAI && !p.IsOpenAIFormat:
-			body = convertOpenAIToClaudeRequest(body)
-		case !openAI && p.IsOpenAIFormat:
-			body = convertClaudeToOpenAI(body)
+	proto := p.Protocol(path)
+	if path == "/v1/messages" && p.UpstreamProtocol != "" && proto != config.Messages {
+		if err := mergeSystemTurns(body); err != nil {
+			return nil, err
 		}
-		if p.IsOpenAIFormat != openAI && imageBlocks(body["messages"]) != in.images {
+	}
+	var err error
+	switch {
+	case path == "/v1/messages/count_tokens":
+	case path == "/v1/responses" && proto != config.Responses:
+		body, err = fromResponses(body, proto, in)
+	case path == "/v1/messages" && proto == config.Responses:
+		body, err = toResponses(body)
+	case proto == config.Gemini:
+		body, err = toGemini(body, p.ID)
+	case openAI && proto == config.Messages:
+		body = convertOpenAIToClaudeRequest(body)
+	case !openAI && proto == config.Chat:
+		if p.UpstreamProtocol != "" {
+			if err := validateClaudeTools(body); err != nil {
+				return nil, err
+			}
+		}
+		body = convertClaudeToOpenAI(body)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if in.images != 0 {
+		count := imageBlocks(body["messages"]) + imageBlocks(body["input"])
+		if proto == config.Gemini {
+			count = geminiImageCount(body)
+		}
+		if count != in.images {
 			return nil, errImageConversion
 		}
+	}
+	if path != "/v1/messages/count_tokens" && (proto == config.Chat || proto == config.Messages) {
 		if oc := asMap(body["output_config"]); oc != nil {
 			body["output_config"] = maps.Clone(oc)
 		}
-		applyToolReasoningCompat(body, model, p.IsOpenAIFormat)
+		applyToolReasoningCompat(body, model, proto == config.Chat)
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
 	thinking := asString(asMap(body["thinking"])["type"])
-	if path == "/v1/messages" && !p.IsOpenAIFormat && strings.HasPrefix(strings.ToLower(model), "deepseek-") &&
+	if path != "/v1/messages/count_tokens" && proto == config.Messages && strings.HasPrefix(strings.ToLower(model), "deepseek-") &&
 		(thinking == "enabled" || thinking == "adaptive") && bytes.Contains(raw, []byte(`"tool_use"`)) {
 		if patched, ok := quoteForeignToolHistory(raw); ok {
 			raw = patched
@@ -132,35 +185,36 @@ func buildUpstreamRequest(c *gin.Context, original []byte, p *config.Provider, m
 	if err != nil {
 		return nil, nil, "", err
 	}
-	endpoint := strings.TrimPrefix(path, "/v1")
-	if path == "/v1/messages" || path == "/v1/chat/completions" {
-		if p.IsOpenAIFormat {
-			endpoint = "/chat/completions"
-		} else {
-			endpoint = "/messages"
-		}
-	}
-	base := strings.TrimRight(p.BaseURL, "/")
-	if i := strings.Index(base, "/v1/"); i >= 0 {
-		base = base[:i+3]
-	}
-	target := config.BuildProviderURL(base, endpoint)
+	proto := p.Protocol(path)
+	target := p.Endpoint(path, model, in.stream)
 	req, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, target, bytes.NewReader(raw))
 	if err != nil {
 		return nil, nil, "", err
 	}
-	req.URL.RawQuery = c.Request.URL.RawQuery
+	native := proto == config.Messages && (path == "/v1/messages" || path == "/v1/messages/count_tokens") ||
+		proto == config.Chat && path == "/v1/chat/completions" ||
+		proto == config.Responses && path == "/v1/responses"
+	if p.UpstreamProtocol == "" || native {
+		req.URL.RawQuery = c.Request.URL.RawQuery
+	}
 	req.Header = c.Request.Header.Clone()
-	for _, k := range []string{"Authorization", "X-Api-Key", "Cookie", "Content-Length", "Accept-Encoding", "Proxy-Authorization", "Connection", "Transfer-Encoding"} {
+	for _, k := range []string{"Authorization", "X-Api-Key", "Cookie", "X-Goog-Api-Key", "Content-Length", "Accept-Encoding", "Proxy-Authorization", "Connection", "Transfer-Encoding"} {
 		req.Header.Del(k)
 	}
-	if p.IsOpenAIFormat {
+	if proto != config.Messages {
 		req.Header.Del("Anthropic-Version")
 		req.Header.Del("Anthropic-Beta")
 	} else if req.Header.Get("Anthropic-Version") == "" {
 		req.Header.Set("Anthropic-Version", "2023-06-01")
 	}
-	req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	switch {
+	case proto == config.Gemini:
+		req.Header.Set("X-Goog-Api-Key", p.APIKey)
+	case p.UpstreamProtocol == config.Messages:
+		req.Header.Set("X-Api-Key", p.APIKey)
+	default:
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Request-Id", id)
 	return req, raw, historyBody(raw), nil
@@ -179,20 +233,30 @@ var stripQuotes = strings.NewReplacer("'", "", "\"", "", "`", "")
 // generated text, user prompts or unstructured successful responses.
 func classifyError(data []byte) (failed, unsupportedImage bool) {
 	var envelope struct {
-		Error   json.RawMessage `json:"error"`
-		Message string          `json:"message"`
-		Detail  string          `json:"detail"`
-		Type    string          `json:"type"`
+		Error    json.RawMessage `json:"error"`
+		Response struct {
+			Error json.RawMessage `json:"error"`
+		} `json:"response"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+		Type    string `json:"type"`
 	}
 	if json.Unmarshal(data, &envelope) != nil {
 		return false, false
 	}
-	failed = len(envelope.Error) > 0 && string(envelope.Error) != "null" || envelope.Type == "error"
-	var e struct{ Code, Type, Message string }
+	if envelope.Type == "response.failed" {
+		envelope.Error = envelope.Response.Error
+	}
+	failed = envelope.Type == "response.failed" || len(envelope.Error) > 0 && string(envelope.Error) != "null" || envelope.Type == "error"
+	var e struct {
+		Code          any
+		Type, Message string
+	}
 	if failed && json.Unmarshal(envelope.Error, &e) != nil {
 		_ = json.Unmarshal(envelope.Error, &e.Message)
 	}
-	for _, code := range []string{e.Code, e.Type} {
+	for _, code := range []string{asString(e.Code), e.Type, envelope.Code} {
 		switch strings.ToLower(code) {
 		case "unsupported_image_input", "image_input_not_supported", "vision_not_supported", "model_does_not_support_images":
 			return true, true
@@ -287,12 +351,33 @@ func firstStreamError(a *proxyAttempt) (bool, bool, error) {
 			if data == "" {
 				continue
 			}
-			if strings.Contains(data, `"ping"`) {
-				var metadata struct {
-					Type string `json:"type"`
-				}
-				if json.Unmarshal([]byte(data), &metadata) == nil && metadata.Type == "ping" {
+			// These headers carry no user-visible output. Keep the prefix
+			// buffered until an actual content event or an explicit rejection.
+			var meta struct {
+				Type    string `json:"type"`
+				Message struct {
+					Content []json.RawMessage `json:"content"`
+				} `json:"message"`
+				Response struct {
+					Output []json.RawMessage `json:"output"`
+				} `json:"response"`
+				Error json.RawMessage `json:"error"`
+			}
+			if json.Unmarshal([]byte(data), &meta) == nil && len(meta.Error) == 0 {
+				switch meta.Type {
+				case "ping":
 					continue
+				case "response.created", "response.in_progress":
+					if a.provider.UpstreamProtocol != "" && len(meta.Response.Output) == 0 {
+						continue
+					}
+				case "message_start":
+					// Compatibility mode commits message_start immediately. An
+					// idle timeout after it must never replay a legacy stream.
+					if a.provider.UpstreamProtocol != "" && len(meta.Message.Content) == 0 {
+						a.noteUsage([]byte(data))
+						continue
+					}
 				}
 			}
 			failed, unsupported := classifyError([]byte(data))

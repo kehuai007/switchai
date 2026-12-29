@@ -19,6 +19,7 @@ import (
 // One run belongs to one admitted downstream request. A retry spends a send
 // on the same target, a switch starts a different one, and a skip spends none.
 type routeRun struct {
+	functionNames                functionNames
 	ctx                          context.Context
 	path                         string
 	previous                     *proxyAttempt
@@ -57,14 +58,16 @@ func protocol(p *config.Provider, path string) string {
 	if p == nil {
 		return ""
 	}
-	switch path {
-	case "/v1/responses":
-		return "Responses"
-	case "/v1/messages/count_tokens":
+	if path == "/v1/messages/count_tokens" {
 		return "Count Tokens"
 	}
-	if p.IsOpenAIFormat {
+	switch p.Protocol(path) {
+	case config.Responses:
+		return "Responses"
+	case config.Chat:
 		return "Chat"
+	case config.Gemini:
+		return "Gemini"
 	}
 	return "Messages"
 }
@@ -111,16 +114,21 @@ func (a *proxyAttempt) note(reason string) {
 // An upstream can report usage even for an error. Record it for diagnosis
 // without adding those tokens to the final response or the customer's quota.
 func (a *proxyAttempt) noteUsage(body []byte) {
-	if a == nil || a.run == nil || a.run.current < 0 || !bytes.Contains(body, []byte(`"usage"`)) {
+	if a == nil || a.run == nil || a.run.current < 0 || !bytes.Contains(body, []byte(`"usage`)) {
 		return
 	}
-	model, input, output, read, write := extractResponseUsage(body, a.provider.IsOpenAIFormat)
+	var raw object
+	if decodeJSON(body, &raw) != nil {
+		return
+	}
+	model, snapshot := protocolUsage(raw, a.provider.Protocol(a.run.path))
 	last := &a.run.attempts[len(a.run.attempts)-1]
 	if model != "" {
 		last.Model = model
 	}
-	last.Tokens = stats.Tokens{Input: input, Output: output, CacheRead: read, CacheWrite: write}
-	a.run.steps[a.run.current].TotalTokens = input + output + read + write
+	tokens := &last.Tokens
+	snapshot.apply(&tokens.Input, &tokens.Output, &tokens.CacheRead, &tokens.CacheWrite)
+	a.run.steps[a.run.current].TotalTokens = tokens.Input + tokens.Output + tokens.CacheRead + tokens.CacheWrite
 }
 
 // Derive analytics from finalized P0 steps without changing routing or
@@ -209,6 +217,7 @@ func (r *routeRun) complete(status int, started bool, tokens int) []history.Rout
 func (r *routeRun) execute(c *gin.Context, raw []byte, primary *config.Provider, m *config.ModelMapping, openAI bool, id string) proxyAttempt {
 	path := c.Request.URL.Path
 	r.path = path
+	in, _ := c.Value("gateway.input").(*gatewayInput)
 	direct := m.FallbackEnabled && m.FallbackOnImage && r.images > 0 && path != "/v1/messages/count_tokens"
 	targets := append([]config.FallbackTarget{{ProviderID: primary.ID, Model: m.ProviderModel}}, m.Fallbacks()...)
 	seen := map[[2]string]bool{}
@@ -254,6 +263,13 @@ func (r *routeRun) execute(c *gin.Context, raw []byte, primary *config.Provider,
 			}
 			continue
 		}
+		if why := in.restrictions(p, path); why != "" {
+			skip(why)
+			if r.sent == 0 {
+				last.err = unsupported(why)
+			}
+			continue
+		}
 		seen[key] = true
 		if blocked, info := quotaBlocked(p); blocked {
 			skip("quota")
@@ -264,11 +280,11 @@ func (r *routeRun) execute(c *gin.Context, raw []byte, primary *config.Provider,
 		}
 		// When an account was just rate-limited, prefer an independent backup.
 		// Keep the legacy same-provider retry when it is the only option.
-		if limited[p.ID] && hasAlternative(targets[i+1:], limited, path, r.images) {
+		if limited[p.ID] && hasAlternative(targets[i+1:], limited, path, r.images, in) {
 			skip("rate_limited")
 			continue
 		}
-		bypass := i == 0 && providerRateLimitBreaker.isOpen(primary.ID) && !hasAlternative(targets[1:], nil, path, r.images)
+		bypass := i == 0 && providerRateLimitBreaker.isOpen(primary.ID) && !hasAlternative(targets[1:], nil, path, r.images, in)
 		ticket := providerRateLimitBreaker.acquire(p.ID, bypass)
 		if ticket == nil {
 			skip("cooldown")
@@ -336,13 +352,13 @@ func (r *routeRun) execute(c *gin.Context, raw []byte, primary *config.Provider,
 	return last
 }
 
-func hasAlternative(targets []config.FallbackTarget, limited map[string]bool, path string, images int) bool {
+func hasAlternative(targets []config.FallbackTarget, limited map[string]bool, path string, images int, in *gatewayInput) bool {
 	for _, t := range targets {
 		if t.Disabled || limited[t.ProviderID] || t.Model == "" || t.TextOnly && images > 0 {
 			continue
 		}
 		p := config.GetConfig().GetProviderByID(t.ProviderID)
-		if p == nil || !p.IsActive || !endpointSupported(path, p) || providerRateLimitBreaker.isOpen(p.ID) {
+		if p == nil || !p.IsActive || !endpointSupported(path, p) || in.restrictions(p, path) != "" || providerRateLimitBreaker.isOpen(p.ID) {
 			continue
 		}
 		if blocked, _ := quotaBlocked(p); !blocked {

@@ -1,6 +1,6 @@
 // Shared labels for live provider health and persisted, per-request attempts.
 const routeReasons = {
-    image_unsupported: '模型拒图', image_route: '含图直达兜底', text_only: '仅支持文本',
+    image_unsupported: '模型拒图', image_route: '含图直达兜底', text_only: '仅支持文本', no_stream:'不支持流式', no_tools:'不支持工具',
     image_conversion: '协议无法保留图片', protocol: '协议不兼容', quota: '配额不足',
     disabled: '已禁用', duplicate: '重复目标', unavailable: '供应商不可用',
     rate_limited: '同账号限流', cooldown: '冷却或恢复探测中', attempt_budget: '次数已用完',
