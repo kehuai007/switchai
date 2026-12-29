@@ -13,6 +13,7 @@ import (
 	"switchai/history"
 	"switchai/logger"
 	"switchai/quota"
+	"switchai/stats"
 )
 
 // One run belongs to one admitted downstream request. A retry spends a send
@@ -25,6 +26,7 @@ type routeRun struct {
 	start                        time.Time
 	images                       int
 	steps                        []history.RouteStep
+	attempts                     []stats.Attempt
 	target, sent, retries, limit int
 	current                      int
 	sendStart                    time.Time
@@ -88,6 +90,7 @@ func (r *routeRun) step(p *config.Provider, model string, n int, reason string) 
 		s.Images = r.images
 		r.current = len(r.steps)
 		r.sendStart = time.Now()
+		r.attempts = append(r.attempts, stats.Attempt{ProviderID: p.ID, Provider: p.Name, Model: model, AtMS: r.sendStart.UnixMilli()})
 		r.sent++
 		if n > 1 {
 			r.retries++
@@ -111,8 +114,37 @@ func (a *proxyAttempt) noteUsage(body []byte) {
 	if a == nil || a.run == nil || a.run.current < 0 || !bytes.Contains(body, []byte(`"usage"`)) {
 		return
 	}
-	_, input, output, read, write := extractResponseUsage(body, a.provider.IsOpenAIFormat)
+	model, input, output, read, write := extractResponseUsage(body, a.provider.IsOpenAIFormat)
+	last := &a.run.attempts[len(a.run.attempts)-1]
+	if model != "" {
+		last.Model = model
+	}
+	last.Tokens = stats.Tokens{Input: input, Output: output, CacheRead: read, CacheWrite: write}
 	a.run.steps[a.run.current].TotalTokens = input + output + read + write
+}
+
+// Derive analytics from finalized P0 steps without changing routing or
+// charging a reservation for an extra upstream call.
+func (r *routeRun) outcome(id string, status int, model string, duration, first int64, tokens stats.Tokens) stats.Outcome {
+	n := 0
+	for _, step := range r.steps {
+		if step.Attempt == 0 {
+			continue
+		}
+		r.attempts[n].Success = step.Reason == "success"
+		n++
+	}
+	if n > 0 {
+		last := &r.attempts[n-1]
+		if model != "" && (status < 400 || tokens != (stats.Tokens{})) {
+			last.Model = model
+		}
+		if tokens != (stats.Tokens{}) {
+			last.Tokens = tokens
+		}
+	}
+	return stats.Outcome{RequestID: id, Status: status, DurationMS: duration, FirstMS: first,
+		Counting: r.path == "/v1/messages/count_tokens", Attempts: r.attempts}
 }
 
 func errorReason(err error) string {
@@ -225,7 +257,7 @@ func (r *routeRun) execute(c *gin.Context, raw []byte, primary *config.Provider,
 		seen[key] = true
 		if blocked, info := quotaBlocked(p); blocked {
 			skip("quota")
-			if i == 0 {
+			if i == 0 || (r.sent == 0 && r.blocked == nil && info.Window == "balance") {
 				r.blocked = &info
 			}
 			continue
@@ -267,6 +299,12 @@ func (r *routeRun) execute(c *gin.Context, raw []byte, primary *config.Provider,
 			logger.Info("fallback request_id=%s reason=%s images=%d target=%s model=%s", id, resultReason(last), r.images, p.ID, target.Model)
 		}
 		last = next
+		// A completed HTTP response can race a downstream cancellation.
+		// Let the cancellation path below close it before recording success.
+		if err := r.ctx.Err(); err != nil {
+			ticket.finish(errorReason(err))
+			break
+		}
 		reason := resultReason(next)
 		next.note(reason)
 		if reason == "http_429" {
@@ -327,6 +365,14 @@ func (r *routeRun) fail(c *gin.Context, a proxyAttempt, id, keyID, alias string)
 	case r.sent == 0 && r.blocked != nil:
 		status = 403
 		info := r.blocked
+		if info.Window == "balance" {
+			payload = gin.H{"error": "上游账户余额不足或低于配置的最低余额，暂无可用备用目标", "window": "balance"}
+			break
+		}
+		if info.Window == "bridge" {
+			payload = gin.H{"error": fmt.Sprintf("上游密钥额度已使用 %.2f%%，达到拦截阈值", info.UsedPercent), "window": info.Window, "used_percent": info.UsedPercent}
+			break
+		}
 		window := "区间"
 		if info.Window == "weekly" {
 			window = "本周"
@@ -354,5 +400,6 @@ func (r *routeRun) fail(c *gin.Context, a proxyAttempt, id, keyID, alias string)
 		rec.RequestBody = a.modifiedRequestBody
 		rec.RequestSize = a.requestSize
 	}
+	stats.RecordFailedOutcome(r.outcome(id, status, "", rec.Duration, 0, stats.Tokens{}))
 	history.AddRecord(rec)
 }

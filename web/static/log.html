@@ -14,7 +14,7 @@
         .provider-stat-label { font-size: 12px; color: #666; margin-bottom: 4px; }
         .provider-stat-value { font-size: 20px; font-weight: bold; color: #333; }
         .table-scroll { width: 100%; overflow-x: auto; margin-top: 10px; }
-        .records-table { width: 100%; min-width: 1500px; border-collapse: collapse; }
+        .records-table { width: 100%; border-collapse: collapse; }
         .records-table th { background: #f8f9fa; padding: 12px; text-align: left; font-weight: 600; color: #333; border-bottom: 2px solid #e0e0e0; white-space: nowrap; }
         .records-table td { padding: 10px 12px; border-bottom: 1px solid #f0f0f0; white-space: nowrap; }
         .records-table tr:hover { background: #f8f9fa; }
@@ -150,6 +150,16 @@
             </div>
             <div class="table-scroll">
             <table class="records-table">
+                <colgroup>
+                    <col class="col-time">
+                    <col>
+                    <col class="col-version">
+                    <col class="col-id">
+                    <col span="5">
+                    <col span="2" class="col-route">
+                    <col span="7" class="col-metric">
+                    <col class="col-action">
+                </colgroup>
                 <thead>
                     <tr>
                         <th>时间</th>
@@ -160,22 +170,23 @@
                         <th>密钥</th>
                         <th>供应商</th>
                         <th>用户模型</th>
-                        <th>模型</th>
-                        <th>类型</th>
+                        <th>上游模型</th>
+                        <th>协议</th>
                         <th>重试 / 切换</th>
-                        <th>输入Token</th>
-                        <th>输出Token</th>
+                        <th>输入<span class="token-unit"> Token</span></th>
+                        <th>输出<span class="token-unit"> Token</span></th>
                         <th>缓存读</th>
                         <th>缓存写</th>
                         <th>命中率</th>
-                        <th>总Token</th>
+                        <th>总量<span class="token-unit"> Token</span></th>
                         <th>耗时</th>
-                        <th>日志</th>
+                        <th>操作</th>
                     </tr>
                 </thead>
                 <tbody id="recordsTable"></tbody>
             </table>
             </div>
+            <div class="record-tooltip" id="recordTooltip" role="tooltip" hidden></div>
             <div class="pagination" id="recordsPagination"></div>
         </div>
     </div>
@@ -589,6 +600,48 @@
             button.textContent = open ? '收起' : '展开';
         }
 
+        // The table rounds large counts and durations. Keep exact values on hover.
+        function recordMetric(value, unit = 'Token') {
+            const n = Number(value) || 0;
+            const duration = unit === 'ms';
+            const text = duration ? formatDuration(n) : formatToken(n);
+            if (n < (duration ? 1000 : 1024)) return text;
+            return `<span data-full="${n.toLocaleString()} ${unit}">${text}</span>`;
+        }
+
+        // Measure on demand so live rows need no listeners or layout passes.
+        const recordsGrid = document.querySelector('.records-table');
+        const recordTip = document.getElementById('recordTooltip');
+
+        function hideRecordTip() {
+            recordTip.hidden = true;
+        }
+
+        function showRecordTip(event) {
+            const cell = event.target.closest('td[data-label], th');
+            if (!cell || !window.matchMedia('(min-width: 881px)').matches) return;
+            const value = cell.querySelector('code, .log-link, .badge, [data-full]') || cell;
+            const full = value.dataset.full;
+            if (!full && value.scrollWidth <= value.clientWidth && cell.scrollWidth <= cell.clientWidth) return;
+
+            recordTip.textContent = full || cell.textContent.trim();
+            recordTip.hidden = false;
+            const rect = cell.getBoundingClientRect();
+            const { width, height } = recordTip.getBoundingClientRect();
+            const left = rect.left + (rect.width - width) / 2;
+            const top = rect.top - height - 6;
+            recordTip.style.left = Math.max(8, Math.min(left, document.documentElement.clientWidth - width - 8)) + 'px';
+            recordTip.style.top = (top >= 8 ? top : rect.bottom + 6) + 'px';
+        }
+
+        recordsGrid.addEventListener('pointerover', showRecordTip);
+        recordsGrid.addEventListener('pointerout', hideRecordTip);
+        recordsGrid.addEventListener('focusin', showRecordTip);
+        recordsGrid.addEventListener('focusout', hideRecordTip);
+        window.addEventListener('scroll', hideRecordTip, true);
+        window.addEventListener('resize', hideRecordTip);
+        document.addEventListener('keydown', e => { if (e.key === 'Escape') hideRecordTip(); });
+
         // The initial page and live WebSocket rows share the same labels and actions.
         function recordCells(record) {
             const openAI = record.path?.startsWith('/v1/chat') || record.path === '/v1/responses';
@@ -607,18 +660,19 @@
                     ${record.retry_count || 0} / ${record.route_flags
                         ? (record.switch_count ? `<strong>${record.switch_count}</strong>` : '0') : '未记录'}
                 </td>
-                <td data-label="输入 Token">${formatToken(record.input_tokens || 0)}</td>
-                <td data-label="输出 Token">${formatToken(record.output_tokens || 0)}</td>
-                <td data-label="缓存读">${formatToken(record.cache_read_tokens || 0)}</td>
-                <td data-label="缓存写">${formatToken(record.cache_write_tokens || 0)}</td>
+                <td data-label="输入 Token">${recordMetric(record.input_tokens)}</td>
+                <td data-label="输出 Token">${recordMetric(record.output_tokens)}</td>
+                <td data-label="缓存读">${recordMetric(record.cache_read_tokens)}</td>
+                <td data-label="缓存写">${recordMetric(record.cache_write_tokens)}</td>
                 <td data-label="命中率">${formatPercent(cacheHitRate(record.input_tokens, record.cache_read_tokens, record.cache_write_tokens))}</td>
-                <td data-label="总 Token" class="summary-cell">${formatToken(record.total_tokens || 0)}</td>
-                <td data-label="耗时" class="summary-cell">${formatDuration(record.duration_ms)}</td>
+                <td data-label="总 Token" class="summary-cell">${recordMetric(record.total_tokens)}</td>
+                <td data-label="耗时" class="summary-cell">${recordMetric(record.duration_ms, 'ms')}</td>
                 <td data-label="操作" class="summary-cell"><button type="button" class="log-link" onclick="showDetail('${record.id}')">详情</button><button type="button" class="record-toggle" aria-expanded="false" onclick="toggleRecord(this)">展开</button></td>
             `;
         }
 
         function updateHistoryTable(records) {
+            hideRecordTip();
             const recordsTable = document.getElementById('recordsTable');
             if (records && records.length > 0) {
                 recordsTable.innerHTML = records.map(record => '<tr>' + recordCells(record) + '</tr>').join('');
@@ -1079,7 +1133,10 @@
             if (added && Array.from(table.rows).some(row => row.dataset.recordId === record.id)) return;
             const expiredRow = removed && Array.from(table.rows).find(row => row.dataset.recordId === old.id);
             if (removed) totalRecords = Math.max(0, totalRecords - 1);
-            if (expiredRow) expiredRow.remove();
+            if (expiredRow) {
+                hideRecordTip();
+                expiredRow.remove();
+            }
             if (added) {
                 totalRecords = Math.min(1000, totalRecords + 1);
                 prependRecord(record);
@@ -1095,6 +1152,7 @@
         function prependRecord(record) {
             if (currentPage !== 1 || !recordMatchesFilters(record)) return;
 
+            hideRecordTip();
             const recordsTable = document.getElementById('recordsTable');
             const emptyMsg = recordsTable.querySelector('tr[data-empty]');
             if (emptyMsg) {
@@ -1113,7 +1171,7 @@
         }
 
         async function resetAllStats() {
-            if (!confirm('确定要清空所有统计数据吗？此操作不可恢复！')) {
+            if (!confirm('清空全部用量、性能、费用估算和套餐付款记录？价格版本将保留。此操作不可恢复。')) {
                 return;
             }
 
@@ -1131,7 +1189,7 @@
         }
 
         async function resetProviderStats(providerId) {
-            if (!confirm('确定要清空该供应商的统计数据吗？此操作不可恢复！')) {
+            if (!confirm('清空该供应商的用量、性能、费用估算和套餐付款记录？价格版本将保留。此操作不可恢复。')) {
                 return;
             }
 

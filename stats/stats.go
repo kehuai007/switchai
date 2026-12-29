@@ -105,9 +105,11 @@ var (
 )
 
 type Stats struct {
-	mu        sync.RWMutex
-	clients   map[*websocket.Conn]bool
-	broadcast chan UsageRecord
+	// Keep long percentile and cost reads off the single writer connection.
+	ownerDB, reportDB *sql.DB
+	mu                sync.RWMutex
+	clients           map[*websocket.Conn]bool
+	broadcast         chan UsageRecord
 	// writeMu serializes ALL writes to client connections. gorilla/websocket
 	// forbids concurrent writers on a single conn; the initial summary send,
 	// the periodic quota push, and ping frames all funnel through here.
@@ -175,7 +177,19 @@ func Init() {
 	// 首次升级：从最近的 usage_records 回填模型统计（最多 1000 条/7 天）。
 	backfillModelStats()
 
+	reportDB, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err == nil {
+		reportDB.SetMaxOpenConns(1)
+		if err = reportDB.Ping(); err != nil {
+			reportDB.Close()
+			reportDB = nil
+		}
+	}
+	if err != nil {
+		logger.Error("Cannot open read-only statistics connection: %v", err)
+	}
 	stats = &Stats{
+		ownerDB: db, reportDB: reportDB,
 		clients:   make(map[*websocket.Conn]bool),
 		broadcast: make(chan UsageRecord, 1), stop: make(chan struct{}), done: make(chan struct{}),
 	}
@@ -314,6 +328,12 @@ func initDB() error {
 	}
 	for _, migration := range migrations {
 		db.Exec(migration)
+	}
+	if _, err := db.Exec(insightSchema); err != nil {
+		return err
+	}
+	if err := retainInsights(time.Now()); err != nil {
+		return err
 	}
 	return initRollups()
 }
@@ -463,7 +483,13 @@ func GetKeyTodayBuckets(keyID, bucket string) (*TodayStats, error) {
 
 func Shutdown() {
 	if stats != nil && stats.stop != nil {
-		stats.once.Do(func() { close(stats.stop); <-stats.done })
+		stats.once.Do(func() {
+			close(stats.stop)
+			<-stats.done
+			if stats.reportDB != nil {
+				stats.reportDB.Close()
+			}
+		})
 	}
 	if db != nil {
 		db.Close()
@@ -474,6 +500,7 @@ func (s *Stats) handleBroadcast() {
 	if s.done != nil {
 		defer close(s.done)
 	}
+	observed := time.Now().Format(time.DateOnly)
 	pushTicker := time.NewTicker(pushInterval)
 	defer pushTicker.Stop()
 	pingTicker := time.NewTicker(pingInterval)
@@ -490,7 +517,12 @@ func (s *Stats) handleBroadcast() {
 			if s.clientCount() > 0 {
 				s.writeToAllClients(s.GetSummary())
 			}
-		case <-pushTicker.C:
+		case now := <-pushTicker.C:
+			if today := now.Format(time.DateOnly); today != observed && db != nil {
+				if err := retainInsights(now); err == nil {
+					observed = today
+				}
+			}
 			// 空闲也定时推：额度重置等 quota 变化不再依赖 usage 事件。
 			// 无客户端时跳过昂贵的 GetSummary（DB 查询）。
 			if s.clientCount() == 0 {
@@ -811,6 +843,7 @@ func (r *KeyReservation) recordUsage(providerID, providerName, model, userModel,
 		return
 	}
 
+	r.saveInsights(tx, now)
 	if err := tx.Commit(); err != nil {
 		logger.Error("Failed to commit transaction: %v", err)
 		return

@@ -223,6 +223,12 @@ body:has(.modal.show), body:has(#detailModal[style*="flex"]) { overflow: hidden;
 .log-link { display: inline-block; padding: 0; background: transparent; color: var(--accent-ink); font-size: 13px; }
 .history-heading { display: flex; align-items: baseline; gap: 12px; margin-bottom: 14px; }
 #historyCount { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.record-tooltip {
+    position: fixed; z-index: 900; pointer-events: none;
+    width: max-content; max-width: min(36rem, 100vw - 16px); padding: 8px 12px; border-radius: 8px;
+    color: white; background: var(--ink); box-shadow: 0 4px 14px #162c3b26;
+    font-size: 13px; line-height: 1.55; overflow-wrap: anywhere;
+}
 .records-table td { font-size: 13px; }
 .records-table .record-client { font-weight: 600; }
 .record-version code {
@@ -235,12 +241,37 @@ body:has(.modal.show), body:has(#detailModal[style*="flex"]) { overflow: hidden;
         grid-template-columns: 1.15fr 1fr repeat(5, minmax(0,1fr)) 1.3fr auto;
     }
     .log-page .filters :is(input[type=text],select) { min-width: 0; max-width: none; width: 100%; text-overflow: ellipsis; }
-    .records-table :is(td,th) { padding-inline: 8px; }
-    .records-table :is(td,th):last-child:not([colspan]) {
-        position: sticky; right: 0; background: #fff; box-shadow: -1px 0 var(--line);
+    /* The six free-text columns share the space left by controls and metrics. */
+    .records-table { table-layout: fixed; min-width: 1160px; }
+    .records-table .col-time { width: 104px; }
+    .records-table .col-version { width: 82px; }
+    .records-table .col-id { width: 74px; }
+    .records-table .col-route { width: 86px; }
+    .records-table .col-metric { width: 72px; }
+    .records-table .col-action { width: 52px; }
+    .records-table :is(td,th) { padding-inline: 5px; font-variant-numeric: tabular-nums; }
+    .records-table th { font-size: 12px; color: var(--muted); }
+    .records-table td { padding-block: 7px; }
+    .records-table :is(td,th), .records-table :is(.time-time,.time-date,.log-link,.badge,code) {
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
-    .records-table th:last-child:not([colspan]), .records-table tr:hover td:last-child:not([colspan]) { background: var(--soft); }
-    .records-table td.record-version { max-width: 156px; white-space: normal; overflow-wrap: anywhere; }
+    .records-table :is(.log-link,.badge,code) { display: inline-block; max-width: 100%; vertical-align: middle; }
+    .records-table td:first-child .time-time { font-size: 12px; }
+    .records-table :is(td,th):is(:nth-child(10),:nth-child(11),:last-child) { text-align: center; }
+    .records-table :is(td,th):nth-child(n+12):nth-child(-n+18) { text-align: right; }
+    .records-table :is(td,th):last-child:not([colspan]) { border-left: 1px solid var(--line); }
+}
+@media (min-width: 881px) and (max-width: 1640px) {
+    .records-table .col-time { width: 96px; }
+    .records-table .col-version { width: 74px; }
+    .records-table .col-id { width: 68px; }
+    .records-table .col-route { width: 76px; }
+    .records-table .col-metric { width: clamp(54px, 4.2vw, 68px); }
+    .records-table .col-action { width: 46px; }
+    .records-table td { font-size: 12px; }
+    .records-table :is(td,th) { padding-inline: 4px; }
+    .records-table .badge { padding-inline: 5px; }
+    .records-table .token-unit { display: none; }
 }
 @media (min-width: 881px) and (max-width: 1279px) {
     .log-page .filters { grid-template-columns: repeat(4,minmax(0,1fr)) auto; }
@@ -315,7 +346,7 @@ body:has(.modal.show), body:has(#detailModal[style*="flex"]) { overflow: hidden;
     .filters #filterClient { padding-inline: 8px !important; }
     .log-page .table-scroll { overflow: visible; }
     .records-table, .model-table { display: block; min-width: 0; width: 100%; }
-    .records-table thead, .model-table thead { display: none; }
+    .records-table colgroup, .records-table thead, .model-table thead { display: none; }
     .records-table tbody, .model-table tbody { display: grid; gap: 12px; grid-template-columns: minmax(0,1fr); }
     .records-table tr, .model-table tr {
         display: grid; gap: 12px; grid-template-columns: repeat(2,minmax(0,1fr));

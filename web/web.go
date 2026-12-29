@@ -124,6 +124,7 @@ func RegisterRoutes(r *gin.Engine) {
 	// 需要认证的 API 路由组
 	api := r.Group("/api")
 	api.Use(authMiddleware())
+	registerTools(api)
 	{
 		// 服务器密钥管理
 		api.GET("/server-keys", getServerKeys)
@@ -561,6 +562,25 @@ func handleHistoryWebSocket(c *gin.Context) {
 	}
 }
 
+func quotaWindow(w quota.IntervalWindow) config.QuotaWindowJSON {
+	q := config.QuotaWindowJSON{
+		Balance: w.Balance,
+		Enabled: w.Enabled, RemainingPercent: w.RemainingPercent, UsedPercent: w.UsedPercent, ResetInSec: w.ResetInSec,
+		ResetInHuman: w.ResetInHuman, TotalCount: w.TotalCount, UsageCount: w.UsageCount, Status: w.Status,
+		Limit: w.Limit, Remaining: w.Remaining, Period: w.Period, Unlimited: w.Unlimited,
+	}
+	if !w.StartTime.IsZero() {
+		q.StartTime = w.StartTime.UnixMilli()
+	}
+	if !w.EndTime.IsZero() {
+		q.EndTime = w.EndTime.UnixMilli()
+	}
+	if !w.LastSuccessAt.IsZero() {
+		q.LastSuccessAt = w.LastSuccessAt.UnixMilli()
+	}
+	return q
+}
+
 func getProviders(c *gin.Context) {
 	cfg := config.GetConfig()
 	// 不返回实际的 API Key，保护密钥安全
@@ -572,38 +592,12 @@ func getProviders(c *gin.Context) {
 	flags := quota.BlockEnabledFlags()
 	for i := range providers {
 		pid := providers[i].ID
-		if snap, ok := snaps[pid]; ok && snap != nil {
-			if snap.Interval.LastSuccessAt.IsZero() {
-				if snap.Interval.LastError != "" {
-					providers[i].QuotaError = snap.Interval.LastError
-				}
-			} else {
-				providers[i].QuotaInterval = config.QuotaWindowJSON{
-					Enabled:          true,
-					RemainingPercent: snap.Interval.RemainingPercent,
-					UsedPercent:      snap.Interval.UsedPercent,
-					StartTime:        snap.Interval.StartTime.UnixMilli(),
-					EndTime:          snap.Interval.EndTime.UnixMilli(),
-					ResetInSec:       snap.Interval.ResetInSec,
-					ResetInHuman:     snap.Interval.ResetInHuman,
-					TotalCount:       snap.Interval.TotalCount,
-					UsageCount:       snap.Interval.UsageCount,
-					Status:           snap.Interval.Status,
-				}
-				providers[i].QuotaWeekly = config.QuotaWindowJSON{
-					Enabled:          true,
-					RemainingPercent: snap.Weekly.RemainingPercent,
-					UsedPercent:      snap.Weekly.UsedPercent,
-					StartTime:        snap.Weekly.StartTime.UnixMilli(),
-					EndTime:          snap.Weekly.EndTime.UnixMilli(),
-					ResetInSec:       snap.Weekly.ResetInSec,
-					ResetInHuman:     snap.Weekly.ResetInHuman,
-					TotalCount:       snap.Weekly.TotalCount,
-					UsageCount:       snap.Weekly.UsageCount,
-					Status:           snap.Weekly.Status,
-				}
-			}
-			providers[i].QuotaEnabled = snap.Interval.Enabled
+		providers[i].QuotaEnabled = providers[i].QuotaPath != "" || providers[i].DeepSeek.Currency != ""
+		if snap := snaps[pid]; snap != nil {
+			providers[i].QuotaError = snap.Interval.LastError
+			providers[i].QuotaInterval = quotaWindow(snap.Interval)
+			providers[i].QuotaWeekly = quotaWindow(snap.Weekly)
+			providers[i].QuotaEnabled = providers[i].QuotaEnabled || snap.Interval.Enabled || snap.Interval.LastError != ""
 		}
 		providers[i].QuotaBlockEnabled = flags[pid]
 	}
@@ -622,6 +616,8 @@ func addProvider(c *gin.Context) {
 		return
 	}
 	p := body.Provider
+	p.QuotaPath = ""
+	p.DeepSeek = config.DeepSeekSettings{}
 	p.ID = uuid.New().String()
 	p.CreatedAt = time.Now().Format(time.RFC3339)
 	p.IsActive = body.Active == nil || *body.Active
@@ -649,12 +645,17 @@ func updateProvider(c *gin.Context) {
 	}
 	id := c.Param("id")
 	changedConnection := false
+	changedActive := false
 	p, err := config.GetConfig().EditProvider(id, func(p *config.Provider) {
 		changedConnection = body.APIKey != "" || body.BaseURL != nil && *body.BaseURL != p.BaseURL || body.OpenAI != nil && *body.OpenAI != p.IsOpenAIFormat
 		if body.Name != nil {
 			p.Name = *body.Name
 		}
 		if body.BaseURL != nil {
+			if p.BaseURL != *body.BaseURL {
+				p.QuotaPath = ""
+				p.DeepSeek = config.DeepSeekSettings{}
+			}
 			p.BaseURL = *body.BaseURL
 		}
 		if body.APIKey != "" {
@@ -667,6 +668,7 @@ func updateProvider(c *gin.Context) {
 			p.IsOpenAIFormat = *body.OpenAI
 		}
 		if body.Active != nil {
+			changedActive = p.IsActive != *body.Active
 			p.IsActive = *body.Active
 		}
 	})
@@ -677,6 +679,9 @@ func updateProvider(c *gin.Context) {
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
+	}
+	if changedConnection || changedActive {
+		quota.ClearSnapshot(id)
 	}
 	if changedConnection {
 		proxy.ForgetHealth(id)
@@ -830,6 +835,7 @@ func activateProvider(c *gin.Context) {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
+	quota.ClearSnapshot(id)
 	broadcastConfigChange(c, "provider_activated", id)
 	c.JSON(http.StatusOK, gin.H{
 		"message":   "Provider activation toggled",

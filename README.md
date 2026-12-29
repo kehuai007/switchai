@@ -16,12 +16,15 @@
 - 🚦 **请求次数限额** 可按密钥设置每天和累计请求次数，任一超额返回 403。目前没有按费用拦截的功能。
 - 🌐 **多端登录**：每个设备独立 session token，单端登出不影响其他设备
 
-### 配额监控 (MiniMax Token Plan)
+### 余额与限额
+- **DeepSeek 账户余额** 可查看充值、赠金和可用余额，按人民币或美元设置最低余额，低于阈值自动尝试备用目标。
+- **OpenRouter 兼容额度** 在供应商卡片中按需启用，使用同源查询路径。旧供应商默认不开启。
 - 📊 **MiniMax 配额轮询**：每 10s 自动调用上游 `/v1/token_plan/remains`，拉取 5h 区间与 7d 本周两个窗口的用量
-- 🎚️ **拦截开关**：每个 provider 可独立开关额度拦截，触发时返回 403 并附带 `window` / `used_percent` / `reset_in_sec`
+- 🎚️ **拦截开关** 每个供应商可单独设置。触发时继续尝试已配置的备用目标。若主目标被拦截且无其他可发送目标，返回 403。
 - 🔁 **懒重置**：窗口 EndTime 过期后视为已重置，不再拦截
 
 ### 统计 & 历史
+- **转发性能、费用估算、用量日历** 分别核对请求与上游尝试的成功率、价格覆盖情况和近 120 天的每日用量。
 - 📈 **Token 统计** 按模型、客户端和版本查看请求数、输入、输出、缓存及总 Token
 - 📉 **今日统计折线图**：每个密钥 5h / hour / 7d 多桶时间序列，多 Y 轴渲染（ECharts）
 - 📜 **请求历史**：最近 1000 条记录入库 SQLite，毫秒级时间戳，详情查看 + JSON 格式化
@@ -180,6 +183,22 @@ sudo ./switchai-linux-amd64 -uninstall
 - **配额卡片**：MiniMax 提供商自动展示 5h 区间 / 7d 本周两个横向进度条 + 重置时间，可启用「额度不足时拦截」开关
 - **密钥今日统计**：点开每个密钥的「今日统计」按钮，按 5h / 1h / 7d 桶渲染请求数 / 总 Tokens 折线图
 
+### 统计视图与费用
+
+「使用统计」保留原来的模型和客户端用量，新增三个视图。性能和估价从升级后的请求开始采集，不回推旧日志的成功率和费用。新增统计不改变网关请求计数、配额和路由。
+
+- **转发性能** 按网关最终状态统计成功率，进入路由后最终返回 2xx 的请求计为成功。用户取消计入分母。实际发出的每次上游请求独立计数，跳过的候选不计次。主模型拒图、备用成功时，用户为 1/1，上游为 1/2。计数接口单列。每个供应商、模型的最终请求数仅包含由该目标结束的请求。
+- **首个有效增量** 从收到请求到上游首个非空文本、推理或工具增量，包含前序重试和切换。仅使用成功且耗时有效的流式样本。显示中位数、P95 和样本量。速度按输出 Token 总和除以从首增量到结束的总秒数估算，排除输出不足 8 个 Token 的样本。
+- **费用估算** 选择供应商和上游实际返回的模型名，未返回时采用目标模型名。四项单价使用每百万 Token 的人民币或美元，依次为新增输入、输出、缓存读、缓存写。OpenAI 输入中包含的缓存读先扣除一次。每次上游尝试按开始时刻选取最近生效的价格版本，结算后固定关联，补录或调价不会修改旧账。免费项目明确填 0，未报价单列，不计入已知总价。仅估算明确返回用量的生成请求，包含失败尝试报告的用量。计数接口不估价。套餐实付按付款日期和币种单独登记，不与按量估算相加。
+- **用量日历** 按服务器本地日期展示最近 120 天的请求次数、Token 总量。已有数据从模型小时汇总读取。服务观察到但没有用量的日期显示零，旧记录缺失或全天离线的日期保留为空。点击色块查看当天数值。
+- **清空统计** 同步清除对应的性能与估价明细及套餐付款，保留价格版本和路由配置。新统计表不存放请求体、图片、提示词、请求头或密钥。
+
+### 接入模板和配置迁移
+
+管理概览 → API 提供商 → 接入模板。选择 Anthropic Messages、OpenAI Chat 或 OpenAI Responses 可以查看请求示例并预填 API 格式。示例使用环境变量 `SWITCHAI_URL`、`SWITCHAI_KEY` 和模型别名。Responses 要求上游原生支持 `/v1/responses`。模板偏好仅用于接入与导出，现有 `is_openai_format`、主备列表和图片转换规则保持不变。
+
+导出 JSON 只包含版本、名称、协议、地址和模型清单，剔除地址中的登录信息、查询参数和片段。文件可能含内网地址，分享前请复核。导入先预览，跳过同名或接入配置重复的条目，可取消或选择部分导入。最多 100 条、1 MiB。新供应商默认停用且无密钥，需自行填好密钥后启用。导入不会更改现有密钥和模型映射。
+
 ### 连接测试与转发超时
 
 - 供应商卡片上的「检测地址」根据已保存的 API 格式发送一次 POST。OpenAI 使用 `/v1/chat/completions`，Anthropic 使用 `/v1/messages` 并带上 `anthropic-version: 2023-06-01`。保留桥接路径前缀，已有 `/v1` 时不会重复添加。
@@ -253,6 +272,23 @@ SwitchAI 在 `user_model` 与 `provider_model` 之间建立解耦：
 - `POST /v1/responses` 仅转发给 OpenAI 格式的目标，`POST /v1/messages/count_tokens` 仅转发给 Anthropic 格式的目标。计数请求不会被转换为生成请求。
 - `SWITCHAI_MAX_REQUEST_MIB` 控制请求大小，`SWITCHAI_MAX_RESPONSE_MIB` 控制解压后的非流式响应大小与 SSE 单行上限，单位为 MiB，默认均为 64。历史中每个请求体、响应体超过 4 MiB 时仅记大小和省略提示，转发仍使用完整内容。
 
+## DeepSeek 账户余额
+
+在「管理概览」的供应商卡片点「余额与限额」，选择「DeepSeek 账户余额」。选择账户币种，填写最低余额，按需勾选「余额不足时自动尝试备用模型」。旧配置默认不查询，切换到「默认设置」即可关闭。切换查询方式会替换原来的自定义查询路径。
+
+- 只查询已激活且已配置 API Key 的供应商。使用供应商的 Bearer 密钥，约每分钟发一次 `GET /user/balance`，也可点「刷新余额」。参考 [DeepSeek 官方余额接口](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/)。查询地址使用供应商原有的协议、主机和端口，不带 `/v1` 或 `/anthropic` 前缀，不跟随重定向。中转服务须自行支持同源的这个接口。更换供应商地址后需重新开启。
+- 以 `total_balance` 为准，已包含充值与赠金。人民币和美元分开核对。最低余额可精确到分。例如设为 5.00 元，余额 4.999 元会跳过该供应商，余额 5.00 元继续使用。若接口明确报告 `is_available=false`，也视为余额不足。关闭自动切换后只展示余额。
+- 请求转发只查内存。查询失败、数据缺失、币种不符或两分钟没有新数据时暂停拦截。余额恢复并刷新成功后自动恢复使用。余额不足的候选不消耗尝试次数，不改变图片直达、拒图切换、跨协议转发和流式输出后的处理规则。
+- 若主目标已因余额不足被跳过且没有其他可发送目标，网关返回 403 和 `window="balance"`。请先在模型映射中配置合适的备用目标。
+
+## OpenRouter 兼容限额
+
+在供应商卡片点「余额与限额」，选择「OpenRouter 兼容限额」，填写同源绝对路径，例如 `/api/v1/key` 或 `/bridge/api/v1/key`。该路径从域名根目录开始。参考 [OpenRouter 当前密钥接口](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-api-key)。
+
+- 默认不开启。启用后仅为已激活且设置密钥的供应商每 10 秒查询一次，向相同协议、主机和端口发送 GET，使用该供应商的 Bearer 密钥。请求不跟随重定向，不继承 Base URL 的登录信息或查询参数。修改 Base URL 后需重新配置查询路径。「检测地址」仍然不带密钥。
+- 响应示例 `{"data":{"limit":100,"limit_remaining":74.5,"limit_reset":"monthly"}}`。优先按剩余额度计算已用比例。缺少剩余额度时使用对应窗口的 `usage_daily`、`usage_weekly`、`usage_monthly`，无周期时使用 `usage`。`limit: null` 表示未设限额。
+- 使用供应商现有的拦截开关与阈值。只有最新有效数据达到阈值且开关开启时才跳过该目标。有备用时沿用当前队列和图片能力检查。接口失败、数据不完整、有效期已过或 40 秒没有成功更新时暂停拦截。恢复有效查询后重新判断。更新时间显示在卡片中。
+
 ## 配额监控（MiniMax Token Plan）
 
 针对 BaseURL 命中 `minimaxi.com` 或其子域的 active provider，后台每 10s 调用一次：
@@ -265,7 +301,7 @@ Authorization: Bearer <provider.APIKey>
 返回的 `interval`（约 5h 区间）与 `weekly`（约 7d 本周）窗口同时缓存到内存，包含 `used_percent` / `remaining_percent` / `reset_in_sec` / `reset_in_human` 等字段。
 
 - **展示**：首页每个 provider 卡片显示两条横向进度条
-- **拦截**：当用户为某 provider 开启「额度不足时拦截」且任一窗口 `used_percent ≥ 99%` 时，网关在请求转发前直接返回 403：
+- **拦截**：开启拦截且最新有效窗口达到设定阈值（默认 99%）时，网关跳过该目标。若主目标额度不足且无可用备用，则返回 403：
 
 ```json
 {
@@ -314,6 +350,13 @@ Authorization: Bearer <provider.APIKey>
 - `GET  /api/totp/status` - 查询 2FA 启用状态
 
 ### 提供商管理
+
+- `GET /api/provider-templates` 导出无凭据模板
+- `POST /api/provider-templates/preview` 预览导入冲突
+- `POST /api/provider-templates/import` 新增选中项，提交时再次校验冲突
+- `PUT /api/providers/:id/quota-source` 传入 `{"deepseek":{"currency":"CNY","threshold_cents":500,"block_enabled":true}}` 启用余额查询并设置最低余额为 5 元。`currency` 也支持 `USD`，金额单位为分或美分。
+- `POST /api/providers/:id/balance/refresh` 立即刷新已启用的 DeepSeek 账户余额。`GET /api/providers` 的 `quota_interval.balance` 返回本次结果。
+- `PUT /api/providers/:id/quota-source` 传入 `{"path":"/api/v1/key"}` 开启桥接查询，传入空路径恢复默认
 
 - `GET    /api/providers` - 列出所有 provider（API Key 字段为空）
 - `POST   /api/providers` - 添加 provider
@@ -372,6 +415,9 @@ Authorization: Bearer <provider.APIKey>
 - `GET    /api/stats/daily` - 今日 + 历史每日摘要
 - `POST   /api/stats/reset` - 重置所有统计
 - `POST   /api/stats/reset/:provider_id` - 重置指定 provider 统计
+- `GET /api/stats/insights?range=7d` 获取性能、费用和日历，支持 `1d`、`7d` 和 `30d`
+- `POST /api/stats/prices` 追加价格版本，生效时间 `effective_ms` 为 Unix 毫秒
+- `POST /api/stats/payments` 登记套餐付款，`DELETE /api/stats/payments/:payment` 删除单笔付款
 - `GET    /api/history?page=1&page_size=20` - 分页历史。可用 `client` 和 `client_version` 精确匹配，值为 `__unknown__` 时匹配缺失值。`route` 可选 `switched`、`retried`、`image_switched`、`image_route`、`http_429`、`quota`、`timeout`、`canceled`、`failed` 等。
 - `GET    /api/history-filter-options` - 提供当前客户端、版本号及对应关系（`clients`、`client_versions`、`versions_by_client`）。
 - `GET    /api/history/:id` - 单条历史详情
@@ -397,7 +443,7 @@ switchai/
 ├── providers.json           # 默认 provider 配置示例
 ├── appdata/                 # 数据目录初始化（.switchai）
 ├── config/                  # SQLite 配置层（Provider / ServerKey / ModelMapping / TOTP / Session / Quota）
-├── quota/                   # MiniMax Token Plan 配额轮询 + 拦截决策
+├── quota/                   # MiniMax、DeepSeek 与兼容限额轮询、拦截决策
 ├── proxy/                   # /v1/* 代理 + 格式转换 + 重试 + 解压
 ├── stats/                   # Token / 请求次数 / 限额统计
 ├── history/                 # 请求 / 响应历史（SQLite + WebSocket 推送）

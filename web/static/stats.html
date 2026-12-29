@@ -82,6 +82,7 @@
         }
     </style>
     <link rel="stylesheet" href="/static/app.css">
+    <link rel="stylesheet" href="/static/insights.css">
     <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
 </head>
 <body class="stats-page">
@@ -98,6 +99,12 @@
             </div>
         </header>
 
+    <nav id="reportTabs" aria-label="统计视图">
+        <button data-view="usage" aria-pressed="true">用量概览</button>
+        <button data-view="performance">转发性能</button>
+        <button data-view="cost">费用估算</button>
+        <button data-view="calendar">用量日历</button>
+    </nav>
     <div class="range-bar">
         <div class="range-tabs">
             <button class="range-tab" data-range="1d">当日</button>
@@ -107,6 +114,8 @@
         <span class="range-hint" id="rangeHint">按天统计 · UTC+8</span>
     </div>
 
+    <div id="insightReport" hidden></div>
+    <div id="usageOverview">
     <div class="stat-cards">
         <div class="stat-card">
             <div class="label">总 Token</div>
@@ -203,8 +212,10 @@
             客户端与版本取自网关收到的请求头，代理可能改写或省略这些信息。升级前仅回填能与用量记录一一对应的请求。
         </div>
     </div>
+    </div>
 </div>
 
+<script src="/static/insights.js"></script>
 <script src="static/vendor/echarts.min.js"></script>
 <script>
     const PALETTE = ['#5B8FF9', '#F6903D', '#5AD8A6', '#F6699D', '#7B61FF', '#4ECDC4', '#FFB020', '#8D6E63',
@@ -442,6 +453,10 @@
     async function load() {
         const range = state.range;
         const loadId = ++state.loadId;
+        if (state.view && state.view !== 'usage') {
+            await Insights.render(state.view, range);
+            return;
+        }
         try {
             const res = await fetch('/api/stats/models?range=' + encodeURIComponent(range));
             if (!res.ok) {
@@ -475,6 +490,19 @@
                 '<tr><td colspan="5" style="text-align:center;color:#c53030;padding:30px;">加载失败：' + escapeHtml(e.message) + '</td></tr>';
         }
     }
+
+    document.getElementById('reportTabs').addEventListener('click', event => {
+        const tab = event.target.closest('[data-view]');
+        if (!tab) return;
+        state.view = tab.dataset.view;
+        document.querySelectorAll('[data-view]').forEach(el => el.setAttribute('aria-pressed', String(el === tab)));
+        document.getElementById('usageOverview').hidden = state.view !== 'usage';
+        document.getElementById('insightReport').hidden = state.view === 'usage';
+        document.querySelector('.range-bar').hidden = state.view === 'calendar';
+        document.getElementById('rangeHint').hidden = state.view !== 'usage';
+        if (state.view === 'usage') state.chart?.resize();
+        load();
+    });
 
     document.querySelectorAll('.range-tab').forEach(btn => {
         btn.addEventListener('click', () => {

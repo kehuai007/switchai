@@ -1,4 +1,4 @@
-// Package quota polls MiniMax token-plan usage for active providers and
+// Package quota polls MiniMax token plans and opt-in bridge or DeepSeek balances for active providers and
 // surfaces a per-provider, per-window (interval + weekly) snapshot in
 // memory. Snapshots are exposed via Snapshots() and consumed by the web
 // layer (provider-item-stats card) and the proxy layer (request gating).
@@ -25,19 +25,25 @@ type Snapshot struct {
 // IntervalWindow describes one of the two quota windows (interval = ~5h,
 // weekly = ~7d) as returned by the upstream token_plan endpoint.
 type IntervalWindow struct {
-	Enabled          bool      `json:"enabled"`
-	RemainingPercent float64   `json:"remaining_percent,omitempty"`
-	UsedPercent      float64   `json:"used_percent"`
-	StartTime        time.Time `json:"start_time,omitempty"`
-	EndTime          time.Time `json:"end_time,omitempty"`
-	ResetInSec       int       `json:"reset_in_sec,omitempty"`
-	ResetInHuman     string    `json:"reset_in_human,omitempty"`
-	TotalCount       int64     `json:"total_count,omitempty"`
-	UsageCount       int64     `json:"usage_count,omitempty"`
-	Status           int       `json:"status,omitempty"`
-	LastError        string    `json:"last_error,omitempty"`
-	LastErrorAt      time.Time `json:"last_error_at,omitempty"`
-	LastSuccessAt    time.Time `json:"last_success_at,omitempty"`
+	Balance          *config.AccountBalance `json:"balance,omitempty"`
+	Source           string                 `json:"source,omitempty"`
+	Limit            float64                `json:"limit,omitempty"`
+	Remaining        float64                `json:"remaining"`
+	Period           string                 `json:"period,omitempty"`
+	Unlimited        bool                   `json:"unlimited,omitempty"`
+	Enabled          bool                   `json:"enabled"`
+	RemainingPercent float64                `json:"remaining_percent,omitempty"`
+	UsedPercent      float64                `json:"used_percent"`
+	StartTime        time.Time              `json:"start_time,omitempty"`
+	EndTime          time.Time              `json:"end_time,omitempty"`
+	ResetInSec       int                    `json:"reset_in_sec,omitempty"`
+	ResetInHuman     string                 `json:"reset_in_human,omitempty"`
+	TotalCount       int64                  `json:"total_count,omitempty"`
+	UsageCount       int64                  `json:"usage_count,omitempty"`
+	Status           int                    `json:"status,omitempty"`
+	LastError        string                 `json:"last_error,omitempty"`
+	LastErrorAt      time.Time              `json:"last_error_at,omitempty"`
+	LastSuccessAt    time.Time              `json:"last_success_at,omitempty"`
 }
 
 // BlockInfo is returned by IsBlocked when a window is over the threshold.
@@ -73,10 +79,10 @@ func isQuotaHost(raw string) bool {
 // Package-level state. guarded by stateMu.
 var (
 	stateMu         sync.RWMutex
-	snapshots       = map[string]*Snapshot{}    // providerID -> latest
-	blockEnabled    = map[string]bool{}         // providerID -> toggle
-	blockThresholds = map[string]float64{}      // providerID -> threshold mirror (authoritative value lives on config.Provider)
-	upstreamHTTP    *http.Client                // initialized in Init()
+	snapshots       = map[string]*Snapshot{} // providerID -> latest
+	blockEnabled    = map[string]bool{}      // providerID -> toggle
+	blockThresholds = map[string]float64{}   // providerID -> threshold mirror (authoritative value lives on config.Provider)
+	upstreamHTTP    *http.Client             // initialized in Init()
 )
 
 // IsBlocked returns whether the provider's quota should block upstream
@@ -112,10 +118,13 @@ func IsBlocked(providerID string, threshold float64) (bool, BlockInfo) {
 		if !x.w.Enabled {
 			continue
 		}
-		if !x.w.EndTime.IsZero() && now.After(x.w.EndTime) {
+		if stale(x.w, now) {
 			continue
 		}
 		if x.w.UsedPercent >= threshold {
+			if x.w.Source == "openrouter" {
+				x.name = "bridge"
+			}
 			return true, BlockInfo{
 				Window:       x.name,
 				UsedPercent:  x.w.UsedPercent,
@@ -134,7 +143,7 @@ func Snapshots() map[string]*Snapshot {
 	defer stateMu.RUnlock()
 	out := make(map[string]*Snapshot, len(snapshots))
 	for k, v := range snapshots {
-		// Shallow copy of struct fields (no pointers inside).
+		// Published balances are immutable.
 		c := *v
 		out[k] = &c
 	}
@@ -272,8 +281,6 @@ func safePollOnce() {
 }
 
 // pollOnce iterates all known providers and polls those eligible.
-// The full implementation references config.GetConfig() — stubbed here
-// because Task 6 wires the integration.
 func pollOnce() {
 	providers := eligibleProviders()
 	sem := make(chan struct{}, 4)
@@ -281,17 +288,33 @@ func pollOnce() {
 	for _, p := range providers {
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(id, key string) {
+		go func() {
+			id, key := p.id, p.key
 			defer wg.Done()
 			defer func() { <-sem }()
-			snap, err := pollProviderFull(id, key, upstreamHost)
+			if p.balance {
+				_ = refreshBalance(id, false)
+				return
+			}
+			var snap *Snapshot
+			var err error
+			if p.path != "" {
+				snap, err = pollBridge(id, key, p.base, p.path)
+			} else {
+				snap, err = pollProviderFull(id, key, upstreamHost)
+			}
+			// Discard in-flight responses from an earlier configuration.
+			current := config.GetConfig().GetProviderByID(id)
+			if current == nil || !current.IsActive || current.APIKey != key || current.QuotaPath != p.path || current.BaseURL != p.base || current.DeepSeek.Currency != "" {
+				return
+			}
 			if err != nil {
 				markError(id, err.Error())
 				return
 			}
 			setSnapshot(id, snap)
 			persistQuotaSnapshot(id, snap)
-		}(p.id, p.key)
+		}()
 	}
 	wg.Wait()
 }
@@ -318,11 +341,11 @@ func persistQuotaSnapshot(id string, snap *Snapshot) {
 func markError(id, msg string) {
 	stateMu.Lock()
 	defer stateMu.Unlock()
-	snap := snapshots[id]
-	if snap == nil {
-		snap = &Snapshot{ProviderID: id}
-		snapshots[id] = snap
+	snap := &Snapshot{ProviderID: id}
+	if old := snapshots[id]; old != nil {
+		*snap = *old
 	}
+	snapshots[id] = snap
 	snap.Interval.LastError = msg
 	snap.Interval.LastErrorAt = time.Now()
 	snap.Weekly.LastError = msg
@@ -343,8 +366,10 @@ func loadBlockFlagsFromConfig() {
 
 // eligibleProvider is the minimal view of a provider needed by the poller.
 type eligibleProvider struct {
-	id  string
-	key string
+	balance    bool
+	base, path string
+	id         string
+	key        string
 }
 
 // SetSnapshotForTest injects a snapshot. Test-only — not goroutine-safe
@@ -358,12 +383,12 @@ func PurgeProvider(id string) {
 	stateMu.Lock()
 	defer stateMu.Unlock()
 	delete(snapshots, id)
+	delete(balancePolling, id)
 	delete(blockEnabled, id)
 }
 
 // eligibleProviders returns the providers we should poll: those that are
-// active, have an API key configured, and whose BaseURL targets the
-// upstream quota host (minimaxi.com / *.minimaxi.com). Returns nil if
+// active, have a key and either opted in or use MiniMax. Returns nil if
 // the config singleton has not been initialized.
 func eligibleProviders() []eligibleProvider {
 	if config.GetConfig() == nil {
@@ -371,10 +396,11 @@ func eligibleProviders() []eligibleProvider {
 	}
 	var out []eligibleProvider
 	config.IterateProviders(func(p *config.Provider) {
-		if !p.IsActive || p.APIKey == "" || !isQuotaHost(p.BaseURL) {
+		balance := p.DeepSeek.Currency != ""
+		if !p.IsActive || p.APIKey == "" || (!balance && p.QuotaPath == "" && !isQuotaHost(p.BaseURL)) {
 			return
 		}
-		out = append(out, eligibleProvider{id: p.ID, key: p.APIKey})
+		out = append(out, eligibleProvider{id: p.ID, key: p.APIKey, base: p.BaseURL, path: p.QuotaPath, balance: balance})
 	})
 	return out
 }

@@ -21,7 +21,7 @@ func setupTestDB(t *testing.T) func() {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	if _, err := testDB.Exec(schemaSQL + clientSchema); err != nil {
+	if _, err := testDB.Exec(schemaSQL + clientSchema + insightSchema); err != nil {
 		t.Fatalf("init schema: %v", err)
 	}
 

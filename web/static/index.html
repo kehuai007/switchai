@@ -190,6 +190,7 @@
     </style>
     <link rel="stylesheet" href="/static/app.css">
     <link rel="stylesheet" href="/static/routing.css">
+    <link rel="stylesheet" href="/static/insights.css">
     <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
 </head>
 <body class="index-page">
@@ -337,7 +338,10 @@
         <div class="card">
             <div class="section-head">
                 <h2>API 提供商</h2>
-                <button class="btn-primary" onclick="showAddModal()">添加提供商</button>
+                <div class="insight-actions" id="providerActions">
+                    <button class="btn-neutral" onclick="ProviderTools.templates()">接入模板</button>
+                    <button class="btn-primary" onclick="showAddModal()">添加提供商</button>
+                </div>
             </div>
             <div class="provider-list" id="providerList"></div>
         </div>
@@ -580,6 +584,7 @@
     </div>
 
     <script src="/static/routing.js"></script>
+    <script src="/static/provider-tools.js"></script>
     <script>
         setInterval(refreshHealth, 5000);
         document.addEventListener('visibilitychange', refreshHealth);
@@ -1651,7 +1656,7 @@
                     continue;
                 }
                 const q = quotas[pid];
-                p.quota_enabled  = !!(q.interval && q.interval.enabled);
+                p.quota_enabled = !!(p.deepseek?.currency || p.quota_path || q.interval?.enabled || q.interval?.last_error);
                 p.quota_interval = q.interval || null;
                 p.quota_weekly   = q.weekly   || null;
                 // Propagate upstream last_error (JSON may use snake_case or PascalCase
@@ -1786,8 +1791,25 @@
         }
 
         function renderQuotaBars(p) {
-            if (p.quota_error) {
-                return `<div class="quota-bar-row"><div class="quota-bar-label">错误</div><div class="quota-bar-track"></div><div class="quota-bar-right"><span class="reset">${escapeHtml(p.quota_error)}</span></div></div>`;
+            if (p.deepseek?.currency) return ProviderTools.balance(p);
+            const w = p.quota_interval || {};
+            const millis = v => !v ? 0 : typeof v === 'number' ? v : Date.parse(v);
+            const updated = millis(w.last_success_at);
+            const expiry = millis(w.end_time);
+            const stamp = updated > 0 ? '<div class="quota-stamp">更新于 ' + new Date(updated).toLocaleString('zh-CN', {hour12:false}) + '</div>' : '';
+            if (p.quota_error || (updated > 0 && (Date.now() - updated > 40000 || (expiry > 0 && expiry <= Date.now())))) {
+                return `<div class="quota-stamp warn">${escapeHtml(p.quota_error || '数据过期')} · 暂停拦截</div>` + stamp;
+            }
+            if (p.quota_path) {
+                if (w.unlimited) return '<div class="quota-stamp">密钥未设限额</div>' + stamp;
+                if (!w.enabled) return '<div class="quota-stamp">' + (p.is_active ? '等待额度数据' : '激活后查询额度') + '</div>';
+                const used = Number(w.used_percent || 0);
+                const period = ({daily:'日',weekly:'周',monthly:'月'})[w.period] || '密钥';
+                return `<div class="quota-bar-row" data-pid="${escapeHtml(p.id)}" data-window="interval">
+                    <div class="quota-bar-label">${period}限额</div>
+                    <div class="quota-bar-track"><div class="quota-bar-fill quota-${quotaBarClass(used)}" style="width:${used}%"></div></div>
+                    <div class="quota-bar-right">${used.toFixed(1)}%</div></div>
+                    <div class="quota-stamp">剩余 ${Number(w.remaining).toLocaleString('zh-CN')} / ${Number(w.limit).toLocaleString('zh-CN')}</div>` + stamp;
             }
             const iv = (p.quota_interval && p.quota_interval.used_percent) || 0;
             const wk = (p.quota_weekly   && p.quota_weekly.used_percent)   || 0;
@@ -1823,7 +1845,7 @@
                     </div>
                 </div>`;
 
-            return row5h + '<div class="quota-bar-divider"></div>' + rowWeek;
+            return row5h + '<div class="quota-bar-divider"></div>' + rowWeek + stamp;
         }
 
         function renderProviders() {
@@ -1851,14 +1873,14 @@
                         </div>
                         <div class="provider-stat quota-stat" data-pid="${p.id}" style="display:${p.quota_enabled ? '' : 'none'}">
                             ${renderQuotaBars(p)}
-                            <label class="quota-block-toggle" data-pid="${p.id}">
+                            ${p.deepseek?.currency ? '' : `<label class="quota-block-toggle" data-pid="${p.id}">
                                 <input type="checkbox" class="quota-block-cb" ${p.quota_block_enabled ? 'checked' : ''} />
                                 限额拦截
                                 <select class="quota-block-threshold" data-pid="${p.id}">
                                     ${buildThresholdOptions(p.quota_block_threshold)}
                                 </select>
                                 %
-                            </label>
+                            </label>`}
                         </div>
                         <button type="button" class="usage-stats-btn"
                                 data-pid="${p.id}" title="用量统计"
@@ -1873,6 +1895,8 @@
                     </div>
                     <div class="provider-health">
                         <span data-health-id="${escapeHtml(p.id)}">读取健康状态…</span>
+                        ${p.deepseek?.currency && p.is_active ? `<button class="btn-neutral" type="button" data-refresh-balance="${escapeHtml(p.id)}" onclick="ProviderTools.refreshBalance(this.dataset.refreshBalance)">刷新余额</button>` : ''}
+                        <button class="btn-neutral" type="button" data-quota="${escapeHtml(p.id)}" onclick="ProviderTools.quota(this.dataset.quota)">余额与限额</button>
                         <button class="btn-neutral" type="button" data-id="${escapeHtml(p.id)}" onclick="checkAddress(this)"
                             title="按已保存的 API 格式向对话接口发送空 JSON，不带密钥。验证模型请使用编辑中的「测试模型」。">检测地址</button>
                         <span role="status"></span>
@@ -1914,6 +1938,7 @@
         function hideAddModal() {
             document.getElementById('addModal').classList.remove('show');
             document.getElementById('addForm').reset();
+            delete document.getElementById('addForm').dataset.protocol;
         }
 
         function showEditModal() {
@@ -2149,6 +2174,7 @@
                 api_key: formData.get('api_key'),
                 model: formData.get('model').trim(),
                 is_openai_format: formData.get('is_openai_format') === 'true',
+                preferred_api: formData.get('is_openai_format') === 'false' ? 'messages' : (e.target.dataset.protocol === 'responses' ? 'responses' : 'chat'),
                 is_active: document.querySelector('#addIsActive').checked
             };
 

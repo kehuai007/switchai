@@ -81,7 +81,9 @@ func ResetStats() error {
 	return resetInTransaction(func(tx *sql.Tx) error {
 		_, err := tx.Exec(`DELETE FROM usage_records;DELETE FROM usage_hourly;DELETE FROM provider_stats;
  DELETE FROM key_stats;DELETE FROM key_daily_stats;DELETE FROM model_stats;
- DELETE FROM model_hourly_stats;DELETE FROM client_daily_stats;DELETE FROM provider_token_history;`)
+ DELETE FROM model_hourly_stats;DELETE FROM client_daily_stats;DELETE FROM provider_token_history;
+ DELETE FROM insight_attempts; DELETE FROM plan_payments; DELETE FROM observed_days;
+ INSERT INTO observed_days VALUES(date('now','localtime'));`)
 		return err
 	})
 }
@@ -117,7 +119,7 @@ func ResetProviderStats(providerID string) error {
 				return err
 			}
 		}
-		for _, table := range []string{"usage_records", "usage_hourly", "client_daily_stats", "provider_stats", "provider_token_history"} {
+		for _, table := range []string{"usage_records", "usage_hourly", "client_daily_stats", "provider_stats", "provider_token_history", "insight_attempts", "plan_payments"} {
 			if _, err := tx.Exec("DELETE FROM "+table+" WHERE provider_id=?", providerID); err != nil {
 				return err
 			}
@@ -136,6 +138,7 @@ var admissions = struct {
 var ErrUsageUnavailable = errors.New("无法核对请求额度")
 
 type KeyReservation struct {
+	outcome               *Outcome
 	client, clientVersion string
 	id                    string
 	limited               bool

@@ -739,6 +739,27 @@ func proxyHandler(c *gin.Context) {
 	handleNonStreamResponse(c, resp, provider, requestID, startTime, c.Request.Method, c.Request.URL.Path, modifiedRequestBody, c.Request.Header, attempt.requestSize, actualModel, userModel, keyID, clientIP, isIncomingOpenAIFormat, retryCount, reservation, run)
 }
 
+// Ignore role-only chunks, pings, signatures and empty deltas.
+func firstBusinessDelta(kind string, raw any) bool {
+	switch kind {
+	case "response.output_text.delta", "response.function_call_arguments.delta", "response.reasoning_summary_text.delta":
+		return asString(raw) != ""
+	}
+	d := asMap(raw)
+	for _, key := range []string{"text", "thinking", "partial_json", "content", "reasoning_content", "reasoning"} {
+		if asString(d[key]) != "" {
+			return true
+		}
+	}
+	for _, call := range asSlice(d["tool_calls"]) {
+		fn := asMap(asMap(call)["function"])
+		if asString(fn["name"]) != "" || asString(fn["arguments"]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // handleStreamResponse 处理流式响应（SSE）
 func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.Provider, requestID string, startTime time.Time, method, path, requestBody string, requestHeaders http.Header, requestSize int64, actualModel, userModel string, keyID, clientIP string, isIncomingOpenAIFormat bool, retryCount int, reservation *stats.KeyReservation, run *routeRun) {
 	var firstTokenTime time.Time
@@ -837,15 +858,15 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 			completed = true
 		}
 		choices := asSlice(event["choices"])
-		var delta map[string]any
+		delta := event["delta"]
 		if len(choices) > 0 {
 			choice := asMap(choices[0])
-			delta = asMap(choice["delta"])
+			delta = choice["delta"]
 			if choice["finish_reason"] != nil {
 				completed = true
 			}
 		}
-		if firstTokenTime.IsZero() && (kind == "content_block_delta" || kind == "response.output_text.delta" || asString(delta["content"]) != "" || asString(delta["reasoning_content"]) != "" || len(asSlice(delta["tool_calls"])) > 0) {
+		if firstTokenTime.IsZero() && firstBusinessDelta(kind, delta) {
 			firstTokenTime = time.Now()
 		}
 		if !needsConversion {
@@ -926,6 +947,8 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 		model = "unknown"
 	}
 
+	route := run.complete(status, responseSize > 0, inputTokens+outputTokens+cacheReadTokens+cacheWriteTokens)
+	reservation.SetOutcome(run.outcome(requestID, status, model, duration, timeToFirst, stats.Tokens{Input: inputTokens, Output: outputTokens, CacheRead: cacheReadTokens, CacheWrite: cacheWriteTokens}))
 	// 始终记录统计信息
 	reservation.RecordUsage(provider.ID, provider.Name, model, userModel, "stream", "claude",
 		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, duration, timeToFirst, clientIP)
@@ -955,7 +978,7 @@ func handleStreamResponse(c *gin.Context, resp *http.Response, provider *config.
 		CacheWriteTokens: cacheWriteTokens,
 		TotalTokens:      inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
 		RetryCount:       retryCount,
-		Route:            run.complete(status, responseSize > 0, inputTokens+outputTokens+cacheReadTokens+cacheWriteTokens),
+		Route:            route,
 	})
 }
 
@@ -1024,6 +1047,7 @@ func handleNonStreamResponse(c *gin.Context, resp *http.Response, provider *conf
 
 	// 记录统计信息
 	duration := time.Since(startTime).Milliseconds()
+	reservation.SetOutcome(run.outcome(requestID, resp.StatusCode, model, duration, 0, stats.Tokens{Input: inputTokens, Output: outputTokens, CacheRead: cacheReadTokens, CacheWrite: cacheWriteTokens}))
 	reservation.RecordUsage(provider.ID, provider.Name, model, userModel, "non-stream", "claude",
 		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, duration, 0, clientIP)
 

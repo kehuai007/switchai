@@ -24,7 +24,28 @@ type SessionTokenEntry struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// An empty currency leaves the existing percentage-based quota rules in place.
+type DeepSeekSettings struct {
+	Currency       string `json:"currency"`
+	ThresholdCents int64  `json:"threshold_cents"`
+	BlockEnabled   bool   `json:"block_enabled"`
+}
+
+// Balance amounts are strings in the DeepSeek API and may contain fractions of a cent.
+type BalanceInfo struct {
+	Currency string `json:"currency"`
+	Total    string `json:"total_balance"`
+	Granted  string `json:"granted_balance,omitempty"`
+	ToppedUp string `json:"topped_up_balance,omitempty"`
+}
+
+type AccountBalance struct {
+	Available bool          `json:"is_available"`
+	Infos     []BalanceInfo `json:"balance_infos"`
+}
+
 type Provider struct {
+	PreferredAPI   string `json:"preferred_api,omitempty"` // Template hint only. Routing always uses IsOpenAIFormat.
 	ID             string `json:"id"`
 	Name           string `json:"name"`
 	BaseURL        string `json:"base_url"`
@@ -35,28 +56,36 @@ type Provider struct {
 	Order          int    `json:"order"`
 	IsOpenAIFormat bool   `json:"is_openai_format"` // 标识是否为 OpenAI 格式的 API
 
-	// Quota — 由 quota 包在请求时填充，不持久化（QuotaBlockEnabled 除外，由 Config.QuotaBlockEnabled 单独持久化）。
-	QuotaEnabled        bool            `json:"quota_enabled,omitempty"`
-	QuotaError          string          `json:"quota_error,omitempty"`
-	QuotaInterval       QuotaWindowJSON `json:"quota_interval,omitempty"`
-	QuotaWeekly         QuotaWindowJSON `json:"quota_weekly,omitempty"`
-	QuotaBlockEnabled   bool            `json:"quota_block_enabled"`
-	QuotaBlockThreshold int             `json:"quota_block_threshold"` // 1..100，默认 99
+	// Monetary settings are independent of the MiniMax/OpenRouter percentage gate.
+	DeepSeek            DeepSeekSettings `json:"deepseek"`
+	QuotaPath           string           `json:"quota_path,omitempty"`
+	QuotaEnabled        bool             `json:"quota_enabled,omitempty"`
+	QuotaError          string           `json:"quota_error,omitempty"`
+	QuotaInterval       QuotaWindowJSON  `json:"quota_interval,omitempty"`
+	QuotaWeekly         QuotaWindowJSON  `json:"quota_weekly,omitempty"`
+	QuotaBlockEnabled   bool             `json:"quota_block_enabled"`
+	QuotaBlockThreshold int              `json:"quota_block_threshold"` // 1..100，默认 99
 }
 
 // QuotaWindowJSON 描述某一条额度窗口（5h 区间或 7d 本周）的展示字段。
 // 由 web 层从 quota.Snapshot 转 json 后挂在 Provider 上返回给前端。
 type QuotaWindowJSON struct {
-	Enabled          bool    `json:"enabled"`
-	RemainingPercent float64 `json:"remaining_percent,omitempty"`
-	UsedPercent      float64 `json:"used_percent"`
-	StartTime        int64   `json:"start_time,omitempty"` // unix ms
-	EndTime          int64   `json:"end_time,omitempty"`   // unix ms
-	ResetInSec       int     `json:"reset_in_sec,omitempty"`
-	ResetInHuman     string  `json:"reset_in_human,omitempty"`
-	TotalCount       int64   `json:"total_count,omitempty"`
-	UsageCount       int64   `json:"usage_count,omitempty"`
-	Status           int     `json:"status,omitempty"`
+	Balance          *AccountBalance `json:"balance,omitempty"`
+	LastSuccessAt    int64           `json:"last_success_at,omitempty"`
+	Limit            float64         `json:"limit,omitempty"`
+	Remaining        float64         `json:"remaining"`
+	Period           string          `json:"period,omitempty"`
+	Unlimited        bool            `json:"unlimited,omitempty"`
+	Enabled          bool            `json:"enabled"`
+	RemainingPercent float64         `json:"remaining_percent,omitempty"`
+	UsedPercent      float64         `json:"used_percent"`
+	StartTime        int64           `json:"start_time,omitempty"` // unix ms
+	EndTime          int64           `json:"end_time,omitempty"`   // unix ms
+	ResetInSec       int             `json:"reset_in_sec,omitempty"`
+	ResetInHuman     string          `json:"reset_in_human,omitempty"`
+	TotalCount       int64           `json:"total_count,omitempty"`
+	UsageCount       int64           `json:"usage_count,omitempty"`
+	Status           int             `json:"status,omitempty"`
 }
 
 // BuildProviderURL 拼接 BaseURL 和 endpoint，避免出现 /v1/v1 或 // 这类非法 URL。
@@ -288,6 +317,21 @@ func initDB() error {
 	db.Exec("ALTER TABLE providers ADD COLUMN quota_block_enabled INTEGER DEFAULT 0")
 	// 迁移：添加 quota_block_threshold 列（如果不存在）；默认 99 与现有硬编码行为一致
 	db.Exec("ALTER TABLE providers ADD COLUMN quota_block_threshold INTEGER DEFAULT 99")
+	if _, err := db.Exec("ALTER TABLE providers ADD COLUMN preferred_api TEXT NOT NULL DEFAULT ''"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
+	if _, err := db.Exec("ALTER TABLE providers ADD COLUMN quota_path TEXT NOT NULL DEFAULT ''"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
+	for _, column := range []string{
+		"deepseek_currency TEXT NOT NULL DEFAULT ''",
+		"deepseek_threshold_cents INTEGER NOT NULL DEFAULT 0",
+		"deepseek_block_enabled INTEGER NOT NULL DEFAULT 0",
+	} {
+		if _, err := db.Exec("ALTER TABLE providers ADD COLUMN " + column); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
 	// 迁移：映射兜底字段（如果不存在）。fallback_enabled=0 表示不启用兜底，
 	// 老数据升级后默认关闭，路由行为与升级前完全一致。
 	if _, err := db.Exec("ALTER TABLE model_mappings ADD COLUMN routing_json TEXT"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
@@ -341,7 +385,7 @@ func (c *Config) Load() error {
 	}
 
 	// 加载 providers
-	rows, err := db.Query("SELECT id, name, base_url, api_key, model, is_active, created_at, order_num, COALESCE(is_openai_format, 0), COALESCE(quota_block_enabled, 0), COALESCE(quota_block_threshold, 99) FROM providers ORDER BY order_num")
+	rows, err := db.Query("SELECT id, name, base_url, api_key, model, is_active, created_at, order_num, COALESCE(is_openai_format, 0), COALESCE(quota_block_enabled, 0), COALESCE(quota_block_threshold, 99), quota_path,preferred_api,deepseek_currency,deepseek_threshold_cents,deepseek_block_enabled FROM providers ORDER BY order_num")
 	if err != nil {
 		return err
 	}
@@ -355,7 +399,7 @@ func (c *Config) Load() error {
 		var isOpenAIFormat int
 		var quotaBlock int
 		var quotaThreshold int
-		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &isActive, &p.CreatedAt, &p.Order, &isOpenAIFormat, &quotaBlock, &quotaThreshold); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &isActive, &p.CreatedAt, &p.Order, &isOpenAIFormat, &quotaBlock, &quotaThreshold, &p.QuotaPath, &p.PreferredAPI, &p.DeepSeek.Currency, &p.DeepSeek.ThresholdCents, &p.DeepSeek.BlockEnabled); err != nil {
 			return err
 		}
 		p.IsActive = isActive == 1
@@ -448,16 +492,14 @@ func (c *Config) save() error {
 		if c.QuotaBlockEnabled[p.ID] {
 			quotaBlock = 1
 		}
-		// QuotaBlockThreshold 由 DB DEFAULT 99 提供兜底：当 p.QuotaBlockThreshold==0
-		// （即调用方未显式设值，例如旧 Provider 调用栈或测试构造），省略 INSERT 列以让
-		// SQLite 触发 DEFAULT 99。不在 Go 层做 ==0 翻译，避免把"用户显式存 0"和"未设值"混在一起。
-		if p.QuotaBlockThreshold == 0 {
-			_, err = tx.Exec("INSERT INTO providers (id, name, base_url, api_key, model, is_active, created_at, order_num, is_openai_format, quota_block_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-				p.ID, p.Name, p.BaseURL, p.APIKey, p.Model, isActive, p.CreatedAt, p.Order, isOpenAIFormat, quotaBlock)
-		} else {
-			_, err = tx.Exec("INSERT INTO providers (id, name, base_url, api_key, model, is_active, created_at, order_num, is_openai_format, quota_block_enabled, quota_block_threshold) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-				p.ID, p.Name, p.BaseURL, p.APIKey, p.Model, isActive, p.CreatedAt, p.Order, isOpenAIFormat, quotaBlock, p.QuotaBlockThreshold)
+		// Omit a missing percentage threshold so legacy callers still get DB DEFAULT 99.
+		cols := "id,name,base_url,api_key,model,is_active,created_at,order_num,is_openai_format,quota_block_enabled,quota_path,preferred_api,deepseek_currency,deepseek_threshold_cents,deepseek_block_enabled"
+		args := []any{p.ID, p.Name, p.BaseURL, p.APIKey, p.Model, isActive, p.CreatedAt, p.Order, isOpenAIFormat, quotaBlock, p.QuotaPath, p.PreferredAPI, p.DeepSeek.Currency, p.DeepSeek.ThresholdCents, p.DeepSeek.BlockEnabled}
+		if p.QuotaBlockThreshold != 0 {
+			cols += ",quota_block_threshold"
+			args = append(args, p.QuotaBlockThreshold)
 		}
+		_, err = tx.Exec("INSERT INTO providers ("+cols+") VALUES (?"+strings.Repeat(",?", len(args)-1)+")", args...)
 		if err != nil {
 			return err
 		}

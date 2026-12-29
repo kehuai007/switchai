@@ -224,6 +224,9 @@ func classifyError(data []byte) (failed, unsupportedImage bool) {
 }
 
 func quotaBlocked(p *config.Provider) (bool, quota.BlockInfo) {
+	if p.DeepSeek.Currency != "" {
+		return quota.BalanceBlocked(p)
+	}
 	threshold := p.QuotaBlockThreshold
 	if threshold <= 0 {
 		threshold = 99
