@@ -52,6 +52,8 @@ Content-Type: application/json
 
 用服务器密钥下的模型别名替换示例值。Anthropic 兼容模式会将请求转到 `/v1/messages`，沿用供应商的 Bearer 鉴权，客户端仍收到 Responses 格式的结果。图片可通过 `input_image` 传入 Base64 数据 URL 或图片链接。使用 `previous_response_id`、托管工具或文件 ID 时需配置能保留这些字段的原生 Responses 目标。
 
+Codex 可在 `input` 中通过 `additional_tools` 传入工具定义，使用 `custom_tool_call` 和 `custom_tool_call_output` 传回自定义工具历史。工具结果可包含文本和图片。转 Chat 或 Messages 时，网关只会跳过 Codex 在 `tool_choice: "auto"` 下附带的 `{"type":"web_search","external_web_access":false}`，并在响应头 `X-SwitchAI-Skipped-Tools` 中返回 `web_search`。原生 Responses 目标会收到完整声明。
+
 #### Messages (Anthropic/Claude 格式)
 
 ```http

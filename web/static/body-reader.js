@@ -5,6 +5,8 @@ const BodyReader = (() => {
     const text = value => typeof value === 'string' ? value : '';
     const part = (kind, value, name = '') => ({ kind, value, name: text(name) });
 
+    const toolName = b => [text(b.namespace), text(b.name)].filter(Boolean).join('.');
+
     function block(b) {
         if (typeof b === 'string') return part('text', b);
         switch (b?.type) {
@@ -16,7 +18,9 @@ const BodyReader = (() => {
             case 'redacted_thinking': return part('thinking', '已隐藏');
             case 'image': case 'image_url': case 'input_image': return part('image', b);
             case 'tool_use': case 'server_tool_use': return part('call', b.input, b.name);
-            case 'function_call': return part('call', b.arguments, b.name);
+            case 'function_call': return part('call', b.arguments, toolName(b));
+            case 'custom_tool_call': return part('call', b.input, toolName(b));
+            case 'custom_tool_call_output':
             case 'function_call_output': return part('result', b.output, b.call_id);
             case 'tool_result': return part('result', b.content, b.tool_use_id);
             default: return part('data', b, b?.type);
@@ -87,8 +91,14 @@ const BodyReader = (() => {
         } else if (request) {
             if (data.system) add({ content: data.system }, 'system');
             if (data.instructions) add(data.instructions, 'system');
-            for (const item of list(data.messages ?? data.input ?? data.prompt)) add(item, 'user');
-            result.tools = list(data.tools || data.functions);
+            result.tools = [...list(data.tools || data.functions)];
+            for (const item of list(data.messages ?? data.input ?? data.prompt)) {
+                if (item?.type === 'additional_tools') {
+                    for (const tool of list(item.tools)) result.tools.push(tool);
+                } else {
+                    add(item, ['custom_tool_call', 'function_call'].includes(item?.type) ? 'assistant' : 'user');
+                }
+            }
         } else if (Array.isArray(data.choices)) {
             for (const choice of data.choices) {
                 add(choice?.message ?? choice?.delta ?? choice?.text ?? choice, 'assistant');
@@ -177,9 +187,10 @@ const BodyReader = (() => {
                 append(0, index + '/text/' + (e.content_index ?? 0), 'text', d);
             } else if (type === 'response.reasoning_summary_text.delta') {
                 append(0, index + '/thinking', 'thinking', d);
-            } else if (type === 'response.output_item.added' && e.item?.type === 'function_call') {
-                append(0, index, 'call', e.item.arguments, e.item.name);
-            } else if (type === 'response.function_call_arguments.delta') {
+            } else if (type === 'response.output_item.added' && ['function_call', 'custom_tool_call'].includes(e.item?.type)) {
+                const call = block(e.item);
+                append(0, index, 'call', call.value, call.name);
+            } else if (type === 'response.function_call_arguments.delta' || type === 'response.custom_tool_call_input.delta') {
                 append(0, index, 'call', d);
             } else if (type === 'response.completed') {
                 ended = true;

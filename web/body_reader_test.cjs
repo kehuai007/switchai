@@ -141,3 +141,22 @@ test('history list, header summary and export share the client identity', () => 
     assert.equal(requestInfo(headers, { client: 'MiniMaxCode', client_version: '' }).client, 'MiniMaxCode');
     assert.equal(requestInfo(headers, { client: 'Codex CLI', client_version: '0.99.0' }).client, 'Codex CLI 0.99.0');
 });
+
+test('Codex custom calls show their namespace, raw input and tool images', () => {
+    const call = { type: 'custom_tool_call', name: 'exec', namespace: 'functions', call_id: 'a', input: 'text("ok")' };
+    const image = { type:'input_image', image_url:'https://example.invalid/test.png' };
+    const result = decode(json({ input: [
+        { type:'additional_tools', role:'developer', tools:[{type:'custom', name:'edit'}] }, call,
+        { type:'custom_tool_call_output', call_id:'a', output:[image] }
+    ] }), true);
+    assert.equal(result.tools[0].name, 'edit');
+    assert.deepEqual(result.messages.map(m => m.role), ['assistant','tool']);
+    assert.deepEqual(result.messages[0].parts[0], { kind:'call', name:'functions.exec', value:call.input });
+    assert.deepEqual(result.messages[1].parts[0], { kind:'result', name:'a', value:[image] });
+    const stream = decode(sse(
+        { type:'response.output_item.added', output_index:0, item:{...call, input:''} },
+        { type:'response.custom_tool_call_input.delta', output_index:0, delta:call.input },
+        { type:'response.custom_tool_call_input.done', output_index:0, input:call.input }
+    ));
+    assert.deepEqual(stream.messages[0].parts, result.messages[0].parts);
+});

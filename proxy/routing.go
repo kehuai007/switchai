@@ -23,10 +23,11 @@ import (
 
 // Keep the caller's JSON immutable. Each target gets its own top-level fields.
 type gatewayInput struct {
-	functionNames functionNames
-	payload       map[string]any
-	images        int
-	stream        bool
+	functionNames        functionNames
+	codex, skippedSearch bool
+	payload              map[string]any
+	images               int
+	stream               bool
 }
 
 func decodeJSON(b []byte, v any) error {
@@ -48,7 +49,7 @@ func imageBlocks(content any) int {
 		switch asString(part["type"]) {
 		case "image", "image_url", "input_image":
 			n++
-		case "function_call_output":
+		case "function_call_output", "custom_tool_call_output":
 			n += imageBlocks(part["output"])
 		case "tool_result", "message", "":
 			n += imageBlocks(part["content"])
@@ -95,7 +96,11 @@ func (in *gatewayInput) restrictions(p *config.Provider, path string) string {
 func containsToolHistory(raw any) bool {
 	for _, v := range asSlice(raw) {
 		item := asMap(v)
-		if item["role"] == "tool" || item["tool_calls"] != nil || item["type"] == "function_call" || item["type"] == "function_call_output" {
+		if item["role"] == "tool" || item["tool_calls"] != nil {
+			return true
+		}
+		switch asString(item["type"]) {
+		case "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "additional_tools":
 			return true
 		}
 		for _, part := range asSlice(item["content"]) {
@@ -112,6 +117,8 @@ func prepareBody(in *gatewayInput, path string, p *config.Provider, model string
 	if !endpointSupported(path, p) {
 		return nil, errEndpoint
 	}
+	in.skippedSearch = false
+	in.functionNames = nil
 	body := maps.Clone(in.payload)
 	body["model"] = model
 	proto := p.Protocol(path)

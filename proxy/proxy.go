@@ -646,7 +646,8 @@ func proxyHandler(c *gin.Context) {
 		return
 	}
 	defer reservation.Release()
-	reservation.SetClient(history.IdentifyClient(c.Request.Header))
+	clientName, clientVersion := history.IdentifyClient(c.Request.Header)
+	reservation.SetClient(clientName, clientVersion)
 
 	path := c.Request.URL.Path
 	switch path {
@@ -671,6 +672,7 @@ func proxyHandler(c *gin.Context) {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
+	in.codex = strings.HasPrefix(clientName, "Codex")
 	c.Set("gateway.input", in)
 	c.Header("X-Request-Id", requestID)
 	userModel := asString(in.payload["model"])
@@ -704,6 +706,9 @@ func proxyHandler(c *gin.Context) {
 	run.functionNames = in.functionNames
 	c.Set("gateway.input", nil)
 	resp := attempt.resp
+	if in.skippedSearch && attempt.provider.Protocol(path) != config.Responses {
+		resp.Header.Set("X-SwitchAI-Skipped-Tools", "web_search")
+	}
 	defer resp.Body.Close()
 	logger.Info("route request_id=%s images=%d attempts=%d retries=%d status=%d", requestID, in.images, run.sent, run.retries, resp.StatusCode)
 	// 兜底生效时，后续响应处理与历史统计使用实际生效的 provider/model。

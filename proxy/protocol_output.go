@@ -28,6 +28,8 @@ func newProtocolOutput(p *config.Provider, path, model string, stream bool, name
 
 type outputPart struct {
 	namespace            string
+	custom               bool
+	input                string
 	itemID, name, callID string
 	data                 strings.Builder
 }
@@ -75,10 +77,15 @@ func (p *outputPart) item(status string) object {
 		if p.namespace != "" {
 			m["namespace"] = p.namespace
 		}
-		m["type"] = "function_call"
 		m["call_id"] = p.callID
 		m["name"] = p.name
-		m["arguments"] = p.data.String()
+		if p.custom {
+			m["type"] = "custom_tool_call"
+			m["input"] = p.input
+		} else {
+			m["type"] = "function_call"
+			m["arguments"] = p.data.String()
+		}
 	} else {
 		m["type"] = "message"
 		m["role"] = "assistant"
@@ -194,10 +201,12 @@ func (b *protocolOutput) add(key, name, id, s string, full bool) {
 			return
 		}
 		prefix := "msg_"
-		if name != "" {
+		if fn.custom {
+			prefix = "ctc_"
+		} else if name != "" {
 			prefix = "fc_"
 		}
-		p := &outputPart{namespace: fn.namespace, itemID: prefix + uuid.NewString(), name: name, callID: id}
+		p := &outputPart{custom: fn.custom, namespace: fn.namespace, itemID: prefix + uuid.NewString(), name: name, callID: id}
 		i = len(b.parts)
 		b.indices[key] = i
 		b.parts = append(b.parts, p)
@@ -207,7 +216,7 @@ func (b *protocolOutput) add(key, name, id, s string, full bool) {
 		}
 	}
 	p := b.parts[i]
-	if name != "" && name != p.name || id != "" && id != p.callID {
+	if name != "" && (name != p.name || fn.namespace != p.namespace || fn.custom != p.custom) || id != "" && id != p.callID {
 		b.fail("inconsistent function call identity")
 		return
 	}
@@ -228,7 +237,9 @@ func (b *protocolOutput) add(key, name, id, s string, full bool) {
 		return
 	}
 	p.data.WriteString(s)
-	if b.stream {
+	// Custom arguments are JSON fragments. Only emit their text after the
+	// entire input string has been decoded and validated in finish().
+	if b.stream && !p.custom {
 		b.delta(i, p, s)
 	}
 }
@@ -278,6 +289,13 @@ func (b *protocolOutput) finish() (object, error) {
 			if decodeJSON([]byte(p.data.String()), &args) != nil || args == nil {
 				b.fail("invalid upstream tool arguments")
 			}
+			if p.custom {
+				value, ok := args["input"].(string)
+				if !ok || len(args) != 1 {
+					b.fail("invalid upstream custom tool input")
+				}
+				p.input = value
+			}
 		}
 		if b.responses {
 			content = append(content, p.item(status))
@@ -297,7 +315,10 @@ func (b *protocolOutput) finish() (object, error) {
 	b.start()
 	if b.responses {
 		for i, p := range b.parts {
-			if p.name != "" {
+			if p.custom {
+				b.event("response.custom_tool_call_input.delta", object{"item_id": p.itemID, "output_index": i, "delta": p.input})
+				b.event("response.custom_tool_call_input.done", object{"item_id": p.itemID, "output_index": i, "input": p.input})
+			} else if p.name != "" {
 				data := object{"item_id": p.itemID, "output_index": i, "name": p.name, "arguments": p.data.String()}
 				if p.namespace != "" {
 					data["namespace"] = p.namespace

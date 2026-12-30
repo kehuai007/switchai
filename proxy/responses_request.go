@@ -87,7 +87,11 @@ func fromResponses(src object, target string, in *gatewayInput) (object, error) 
 			return nil, unsupported("text.format")
 		}
 	}
-	tools, names, err := responseTools(src["tools"])
+	declarations, err := responseDeclarations(src, in)
+	if err != nil {
+		return nil, err
+	}
+	tools, names, err := responseTools(declarations)
 	if err != nil {
 		return nil, err
 	}
@@ -95,13 +99,13 @@ func fromResponses(src object, target string, in *gatewayInput) (object, error) 
 	if len(tools) > 0 {
 		req["tools"] = tools
 	}
-	if tc := src["tool_choice"]; tc != nil {
+	if tc := src["tool_choice"]; tc != nil && !(in.skippedSearch && len(tools) == 0) {
 		switch tc {
 		case "none", "auto", "required":
 			req["tool_choice"] = tc
 		default:
 			m := asMap(tc)
-			if m["type"] != "function" || asString(m["name"]) == "" {
+			if (m["type"] != "function" && m["type"] != "custom") || asString(m["name"]) == "" {
 				return nil, unsupported("tool_choice")
 			}
 			name, err := names.wire(m)
@@ -128,26 +132,42 @@ func fromResponses(src object, target string, in *gatewayInput) (object, error) 
 			calls = nil
 		}
 	}
-	pending := map[string]bool{}
+	pending := map[string]string{}
 	for _, raw := range input {
 		item := asMap(raw)
 		id := asString(item["call_id"])
-		switch asString(item["type"]) {
-		case "function_call":
-			var args object
-			if id == "" || pending[id] || asString(item["name"]) == "" || decodeJSON([]byte(asString(item["arguments"])), &args) != nil || args == nil {
-				return nil, unsupported("function_call")
+		kind := asString(item["type"])
+		switch kind {
+		case "additional_tools":
+			continue // already validated and collected by responseDeclarations
+		case "function_call", "custom_tool_call":
+			if id == "" || pending[id] != "" || asString(item["name"]) == "" {
+				return nil, unsupported(kind)
 			}
 			name, err := names.wire(item)
 			if err != nil {
 				return nil, err
 			}
-			pending[id] = true
-			calls = append(calls, object{"id": id, "type": "function", "function": object{"name": name, "arguments": item["arguments"]}})
-		case "function_call_output":
+			arguments := asString(item["arguments"])
+			if kind == "custom_tool_call" {
+				text, ok := item["input"].(string)
+				if !ok {
+					return nil, unsupported("custom tool input")
+				}
+				encoded, _ := json.Marshal(object{"input": text})
+				arguments = string(encoded)
+			} else {
+				var args object
+				if decodeJSON([]byte(arguments), &args) != nil || args == nil {
+					return nil, unsupported(kind)
+				}
+			}
+			pending[id] = kind + "_output"
+			calls = append(calls, object{"id": id, "type": "function", "function": object{"name": name, "arguments": arguments}})
+		case "function_call_output", "custom_tool_call_output":
 			flush()
-			if !pending[id] {
-				return nil, unsupported("function_call_output without matching call")
+			if pending[id] != kind {
+				return nil, unsupported(kind + " without matching call")
 			}
 			delete(pending, id)
 			content, err := responseParts(item["output"])

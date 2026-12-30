@@ -269,6 +269,7 @@ SwitchAI 在 `user_model` 与 `provider_model` 之间建立解耦：
 - **协议与认证**　兼容模式沿用原来的 Bearer。固定 Messages 使用 `x-api-key`，Chat 和 Responses 使用 Bearer。Gemini 使用 `x-goog-api-key`，根地址默认补 `/v1beta`，也可显式指定 `/v1` 或 `/v1beta`。流式路径使用 `:streamGenerateContent?alt=sse`。Gemini 目前作为上游接收 Claude 请求。
 - **能力限制**　`capabilities` 下的 `text_only`、`no_tools`、`no_stream` 默认均为 false。勾选后，含图、带工具或流式请求会在对应供应商处跳过，按映射顺序寻找可用目标。请求日志的转发轨迹显示实际协议与跳过原因。
 - **工具与历史**　支持文本、图片、并行函数调用、调用 ID 和结果续传。Codex 的命名空间函数在发出时展开，返回时按本次请求恢复分组。Chat 的工具消息只能放文本，工具结果里的图片随同对应的调用 ID 放在紧随其后的用户消息中。Gemini 带签名的调用通过临时工具 ID 关联，进程内最多保留 1024 条、有效期 1 小时。重启、过期或切换供应商后缺失签名会拒绝该次转换。
+- **Codex 自定义工具**　支持顶层 `tools` 和 Responses Lite 的 `additional_tools` 声明。转 Chat 或 Messages 时，自定义工具使用单个字符串参数 `input`，保留命名空间和调用 ID。网关会把语法说明交给上游，并在流式参数收齐后将原始字符串返回给客户端。工具由客户端执行。工具结果里的图片同样参与含图直达、拒图切换和文件引用保护。
 - **边界**　需要服务端状态的 `previous_response_id`、`item_reference`、远端内置工具、加密推理记录等不能转换到普通对话接口。网关会继续寻找能保留原请求的目标。没有可用路径时返回明确错误。原生 Responses 请求仍可完整透传。流式生成开始后遇到异常，不会补发成功事件或重放请求。
 
 ### Claude Code 和 Codex 接入
@@ -276,7 +277,7 @@ SwitchAI 在 `user_model` 与 `provider_model` 之间建立解耦：
 在「管理概览 → API 服务器密钥 → 客户端接入」选择客户端、密钥和模型别名。预览按当前网页地址生成，展示主备协议、图片限制，以及此密钥和别名最近 100 条请求中匹配的客户端版本、状态与成功切换记录。版本来自客户端请求头。预览不发起模型调用，不扫描客户端文件，也不包含服务器密钥。
 
 - **Claude Code**　将预览中的 `env` 合并到 `~/.claude/settings.json`，另将 `ANTHROPIC_AUTH_TOKEN` 环境变量设为所选服务器密钥。Base URL 使用 SwitchAI 根地址。
-- **Codex**　将片段合并到 `~/.codex/config.toml`，另设置 `SWITCHAI_KEY` 环境变量。Base URL 以 `/v1` 结尾。使用 Chat 或 Messages 转换时，预览会勾选 `web_search = "disabled"`，可手动取消。需要内置搜索时请选择支持该工具的原生 Responses 目标。
+- **Codex**　将片段合并到 `~/.codex/config.toml`，另设置 `SWITCHAI_KEY` 环境变量。Base URL 以 `/v1` 结尾。使用 Chat 或 Messages 转换时，预览会勾选 `web_search = "disabled"`，可手动取消。Codex 默认附带的可选缓存搜索在 Chat 或 Messages 转换时会被跳过，响应头 `X-SwitchAI-Skipped-Tools` 标记为 `web_search`。需要实际搜索时请选择支持该工具的原生 Responses 目标。
 - **CC Switch**　可在相应客户端添加自定义直连供应商，分别选择 Messages 或 Responses，使用相同地址、服务器密钥及别名。由 SwitchAI 维护有序主备列表。若通过 CC Switch 本地路由接入，建议只在一层开启故障转移，避免重复请求。
 
 ### 图片与兜底模型
