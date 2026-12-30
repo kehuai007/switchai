@@ -663,6 +663,11 @@ func updateProvider(c *gin.Context) {
 			p.UpstreamProtocol = *body.UpstreamProtocol
 		}
 		if body.Capabilities != nil {
+			// Older clients only send the provider-wide switches. An explicit
+			// "models": {} clears all model profiles.
+			if !body.Capabilities.Models.Provided() {
+				body.Capabilities.Models = p.Capabilities.Models
+			}
 			p.Capabilities = *body.Capabilities
 		}
 		if body.Name != nil {

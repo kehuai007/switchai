@@ -263,7 +263,7 @@ func (r *routeRun) execute(c *gin.Context, raw []byte, primary *config.Provider,
 			}
 			continue
 		}
-		if why := in.restrictions(p, path); why != "" {
+		if why := in.restrictions(p, path, target.Model); why != "" {
 			skip(why)
 			if r.sent == 0 {
 				last.err = unsupported(why)
@@ -358,7 +358,7 @@ func hasAlternative(targets []config.FallbackTarget, limited map[string]bool, pa
 			continue
 		}
 		p := config.GetConfig().GetProviderByID(t.ProviderID)
-		if p == nil || !p.IsActive || !endpointSupported(path, p) || in.restrictions(p, path) != "" || providerRateLimitBreaker.isOpen(p.ID) {
+		if p == nil || !p.IsActive || !endpointSupported(path, p) || in.restrictions(p, path, t.Model) != "" || providerRateLimitBreaker.isOpen(p.ID) {
 			continue
 		}
 		if blocked, _ := quotaBlocked(p); !blocked {

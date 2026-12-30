@@ -20,6 +20,25 @@ Authorization: Bearer <server_key>
 
 ### 端点
 
+#### 查询模型能力
+
+```http
+GET /v1/models
+Authorization: Bearer <server_key>
+```
+
+仍按当前密钥列出模型别名。带 `anthropic-version` 的客户端获得 Anthropic 列表结构，其他客户端获得 OpenAI 列表结构。每个 `data[]` 条目可附带下列字段，未设置的字段会省略。
+
+| 字段 | 含义 |
+| --- | --- |
+| `input_modalities` | 输入类型，可选 `text`、`image`、`audio`、`video`、`file` |
+| `output_modalities` | 输出类型，可选 `text`、`image`、`audio`、`video` |
+| `context_window` | 主模型上下文总窗口，单位为 Token |
+| `max_input_tokens` | 主模型最大输入 Token 数 |
+| `max_output_tokens` | 主模型最大输出 Token 数 |
+
+主模型声明了某组类型时，别名查询会合并同组中已启用且协议兼容的备用模型声明，并考虑图片直达设置。列表不显示上游名称和密钥。临时限流、余额和接口实际支持情况仍可能影响请求。管理页为没有明确窗口信息的新模型预填 256K（262,144 Token）。最大输入和最大输出独立设置，留空时省略对应字段，不从总窗口推算。三项 Token 值只用于展示和查询，网关不会据此截断、拒绝或改写请求。
+
 #### Chat Completions (OpenAI 格式)
 
 ```http
@@ -336,6 +355,32 @@ Content-Type: application/json
   "is_openai_format": false
 }
 ```
+
+#### 为同一提供商的不同模型配置能力
+
+在添加或更新提供商的 JSON 中使用 `capabilities.models`，键是上游实际模型名。示例中两个模型都能接受文本，只有第二个声明了图片输入。
+
+```json
+{
+  "capabilities": {
+    "models": {
+      "text-lite": {
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "context_window": 1048576,
+        "max_input_tokens": 128000,
+        "max_output_tokens": 32768
+      },
+      "vision-pro": {
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"]
+      }
+    }
+  }
+}
+```
+
+提交 `models` 会替换该提供商的模型能力表，传入 `{}` 可清空。省略 `models` 时保留原表。每个模型可单独设置 `no_tools`、`no_stream` 和 `text_only`。前两项为真时分别跳过带工具和流式请求，最后一项兼容旧版跳过含图请求的行为。管理页使用 `input_modalities` 和 `output_modalities` 指定允许的类型。旧版提供商级开关仅用于兼容历史配置，新界面保存时会转换成各个模型的设置。每组类型留空表示不添加该组限制。声明后，输入内容或请求的输出类型不匹配时会按映射顺序寻找备用模型。没有显式请求输出类型时按文本处理。勾选类型不会新增上游协议本身缺少的媒体编解码功能。
 
 #### 删除提供商
 

@@ -191,6 +191,7 @@
     <link rel="stylesheet" href="/static/app.css">
     <link rel="stylesheet" href="/static/routing.css">
     <link rel="stylesheet" href="/static/insights.css">
+    <link rel="stylesheet" href="/static/model-profiles.css">
     <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
 </head>
 <body class="index-page">
@@ -395,14 +396,8 @@
                         </optgroup>
                     </select>
                     <p class="protocol-note"></p>
-                    <label>能力限制（不勾选则沿用默认行为）</label>
-                    <div class="protocol-options">
-                        <label><input type="checkbox" name="text_only">仅文本</label>
-                        <label><input type="checkbox" name="no_tools">不支持工具</label>
-                        <label><input type="checkbox" name="no_stream">不支持流式</label>
-                    </div>
-                    <p class="protocol-note">请求超出限制时会跳过该供应商，按映射顺序尝试备用目标。</p>
                 </div>
+                <section class="model-profiles" aria-label="模型能力"></section>
                 <div class="form-group">
                     <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
                         <input type="checkbox" name="is_active" id="addIsActive" style="width: auto; cursor: pointer;" checked>
@@ -463,14 +458,8 @@
                         </optgroup>
                     </select>
                     <p class="protocol-note"></p>
-                    <label>能力限制（不勾选则沿用默认行为）</label>
-                    <div class="protocol-options">
-                        <label><input type="checkbox" name="text_only">仅文本</label>
-                        <label><input type="checkbox" name="no_tools">不支持工具</label>
-                        <label><input type="checkbox" name="no_stream">不支持流式</label>
-                    </div>
-                    <p class="protocol-note">请求超出限制时会跳过该供应商，按映射顺序尝试备用目标。</p>
                 </div>
+                <section class="model-profiles" aria-label="模型能力"></section>
                 <div class="form-group">
                     <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
                         <input type="checkbox" name="is_active" id="editIsActive" style="width: auto; cursor: pointer;">
@@ -619,6 +608,7 @@
     </div>
 
     <script src="/static/routing.js"></script>
+    <script src="/static/model-profiles.js"></script>
     <script src="/static/client-access.js"></script>
     <script src="/static/provider-tools.js"></script>
     <script>
@@ -1777,12 +1767,17 @@
             updateStats(data);
         }
 
-        function renderModelChips(modelStr) {
+        function renderModelChips(modelStr, profiles, providerId) {
             const models = (modelStr || '').split(';').map(s => s.trim()).filter(s => s);
             if (models.length === 0) {
                 return `<div class="model-line"><span class="model-line-empty">—</span></div>`;
             }
-            const chips = models.map(m => '<span class="model-chip">' + escapeHtml(m) + '</span>');
+            const chips = models.map(m => {
+                const details = ModelProfiles.describe(profiles?.[m]);
+                return '<button type="button" class="model-chip' + (details ? ' configured' : '') +
+                    '" data-provider="' + escapeHtml(providerId) + '" title="' +
+                    escapeHtml([m,details || '配置模型能力'].join(' · ')) + '">' + escapeHtml(m) + '</button>';
+            });
             const extra = chips.length > 2
                 ? '<details class="more-models"><summary>更多模型（' + (chips.length - 2) + '）</summary>' + chips.slice(2).join('') + '</details>'
                 : '';
@@ -1798,7 +1793,7 @@
                 <div class="model-format-block">
                     <div class="model-format-row model-format-models">
                         <span class="model-format-key">模型</span>
-                        ${renderModelChips(p.model)}
+                        ${renderModelChips(p.model, p.capabilities?.models, p.id)}
                     </div>
                     <div class="model-format-row model-format-format">
                         <span class="model-format-key">格式</span>
@@ -1975,7 +1970,9 @@
 
         function showAddModal() {
             ClientAccess.fill(document.getElementById('addForm'));
+            ModelProfiles.mount(document.getElementById('addForm'));
             document.getElementById('addModal').classList.add('show');
+            document.querySelector('#addModal .modal-content').scrollTop = 0;
         }
 
         function hideAddModal() {
@@ -1986,6 +1983,7 @@
 
         function showEditModal() {
             document.getElementById('editModal').classList.add('show');
+            document.querySelector('#editModal .modal-content').scrollTop = 0;
         }
 
         function hideEditModal() {
@@ -1994,7 +1992,7 @@
             document.getElementById('testResult').classList.add('hidden');
         }
 
-        function editProvider(id) {
+        function editProvider(id, model) {
             const provider = providers.find(p => p.id === id);
             if (!provider) return;
 
@@ -2004,6 +2002,11 @@
             document.getElementById('editApiKey').value = ''; // 不返回API Key，保持为空
             document.getElementById('editModel').value = provider.model;
             ClientAccess.fill(document.getElementById('editForm'),provider);
+            const imageTargets = new Set(serverKeys.flatMap(k => k.mappings || [])
+                .filter(m => m.fallback_enabled && m.fallback_on_image && m.fallback_provider_id === provider.id &&
+                    !m.routing?.first_disabled && !m.routing?.first_text_only)
+                .map(m => m.fallback_provider_model));
+            ModelProfiles.mount(document.getElementById('editForm'),provider.capabilities,model,imageTargets);
             document.getElementById('editIsActive').checked = provider.is_active;
 
             populateProviderTestModelDropdown(provider.model);
@@ -2095,6 +2098,7 @@
                 }
                 const data = await res.json();
                 document.getElementById('editModel').value = data.models;
+                document.getElementById('editModel').dispatchEvent(new Event('input'));
                 populateProviderTestModelDropdown(data.models);
                 resultEl.innerHTML = `<span style="color: #38a169;">已获取 ${data.count} 个模型，请检查后保存</span>`;
             } catch (err) {
@@ -2129,6 +2133,7 @@
                 }
                 const data = await res.json();
                 document.getElementById('addModel').value = data.models;
+                document.getElementById('addModel').dispatchEvent(new Event('input'));
                 resultEl.innerHTML = `<span style="color: #38a169;">已获取 ${data.count} 个模型，请检查后保存</span>`;
             } catch (err) {
                 resultEl.innerHTML = `<span style="color: #c53030;">请求失败: ${err.message}</span>`;
@@ -2210,13 +2215,14 @@
 
         document.getElementById('addForm').addEventListener('submit', async (e) => {
             e.preventDefault();
+            if (!ModelProfiles.valid(e.target)) return;
             const formData = new FormData(e.target);
             const data = {
                 name: formData.get('name'),
                 base_url: formData.get('base_url'),
                 api_key: formData.get('api_key'),
                 model: formData.get('model').trim(),
-                ...ClientAccess.settings(e.target),
+                ...ClientAccess.settings(e.target, true),
                 is_active: document.querySelector('#addIsActive').checked
             };
 
@@ -2242,6 +2248,7 @@
 
         document.getElementById('editForm').addEventListener('submit', async (e) => {
             e.preventDefault();
+            if (!ModelProfiles.valid(e.target)) return;
             const formData = new FormData(e.target);
             const id = formData.get('id');
             const data = {
@@ -2250,7 +2257,7 @@
                 base_url: formData.get('base_url'),
                 api_key: formData.get('api_key'),
                 model: formData.get('model').trim(),
-                ...ClientAccess.settings(e.target),
+                ...ClientAccess.settings(e.target, true),
                 is_active: document.querySelector('#editIsActive').checked,
                 created_at: providers.find(p => p.id === id)?.created_at || new Date().toISOString()
             };
@@ -2840,6 +2847,8 @@
 
         // Event delegation on provider list (bind once, after DOMContentLoaded)
         document.getElementById('providerList').addEventListener('click', (e) => {
+            const chip = e.target.closest('.model-chip[data-provider]');
+            if (chip) return editProvider(chip.dataset.provider, chip.textContent);
             const row = e.target.closest('.quota-bar-row[data-pid]');
             if (!row) return;
             if (e.target.closest('.quota-block-toggle')) return; // don't conflict with checkbox

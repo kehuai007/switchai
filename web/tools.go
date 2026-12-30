@@ -228,6 +228,7 @@ func exportTemplates(c *gin.Context) {
 			clean := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, RawPath: u.RawPath}
 			base = scrub(clean.String())
 		}
+		p.Capabilities.Models = p.Capabilities.Models.Redacted(scrub)
 		file.Providers = append(file.Providers, providerTemplate{Name: scrub(p.Name), Protocol: protocol, UpstreamProtocol: p.UpstreamProtocol, Capabilities: p.Capabilities, BaseURL: base, Model: scrub(p.Model)})
 	}
 	c.Header("Cache-Control", "no-store")

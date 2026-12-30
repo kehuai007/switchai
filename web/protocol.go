@@ -55,9 +55,14 @@ func clientPreview(c *gin.Context) {
 			row["active"] = p.IsActive && !t.Disabled
 			row["compatible"] = p.SupportsEndpoint(path)
 			row["protocol"] = p.Protocol(path)
-			row["text_only"] = t.TextOnly || p.Capabilities.TextOnly
-			row["no_tools"] = p.Capabilities.NoTools
-			row["no_stream"] = p.Capabilities.NoStream
+			profile := p.Capabilities.ForModel(t.Model)
+			row["text_only"] = t.TextOnly || profile.TextOnly
+			row["no_tools"] = profile.NoTools
+			row["no_stream"] = profile.NoStream
+			if declared, ok := p.Capabilities.Models.Lookup(t.Model); ok {
+				row["capabilities"] = declared
+				row["no_image"] = !profile.Accepts("image")
+			}
 		}
 		row["skip_images"] = i == 0 && mapping.FallbackEnabled && mapping.FallbackOnImage
 		routes = append(routes, row)

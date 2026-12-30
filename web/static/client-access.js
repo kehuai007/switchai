@@ -17,13 +17,11 @@ const ClientAccess = (() => {
         return p.upstream_protocol || String(!!p.is_openai_format);
     }
     function format(p) {
-        const caps = p.capabilities || {};
-        return [names[selection(p)], caps.text_only && '仅文本', caps.no_tools && '无工具', caps.no_stream && '非流式'].filter(Boolean).join(' · ');
+        return names[selection(p)];
     }
-    function settings(form) {
+    function settings(form, includeProfiles = false) {
         const mode = form.elements.is_openai_format.value;
-        const caps = {};
-        for (const k of ['text_only', 'no_tools', 'no_stream']) caps[k] = form.elements[k].checked;
+        const caps = includeProfiles ? {models:ModelProfiles.read(form)} : {};
         return {is_openai_format: ['true','responses','chat'].includes(mode),
             upstream_protocol: ['true','false'].includes(mode) ? '' : mode, capabilities: caps};
     }
@@ -31,7 +29,6 @@ const ClientAccess = (() => {
         const sel = form.elements.is_openai_format;
         if (provider) {
             sel.value = selection(provider);
-            for (const k of ['text_only','no_tools','no_stream']) form.elements[k].checked = !!provider.capabilities?.[k];
         }
         form.querySelector('.protocol-note').textContent = hints[sel.value];
     }
@@ -113,13 +110,20 @@ const ClientAccess = (() => {
                 target.textContent=[r.provider || '未配置', r.model, names[r.protocol]].filter(Boolean).join(' · ');
                 const hint = document.createElement('small');
                 const tags = [!r.active && '已停用',!r.compatible && '协议不兼容',r.text_only && '仅文本',
-                    r.skip_images && '含图跳过',r.no_tools && '无工具',r.no_stream && '非流式'].filter(Boolean);
+                    (r.skip_images || r.no_image) && '含图跳过',r.no_tools && '无工具',r.no_stream && '非流式'].filter(Boolean);
                 hint.textContent=tags.join(' · ') || (r.protocol===(client==='claude'?'messages':'responses')?'原生':'转换');
                 if (tags.length) hint.className='warn';
+                const summary = ModelProfiles.describe(r.capabilities);
+                if (summary) {
+                    const details = document.createElement('span');
+                    details.className = 'profile-summary';
+                    details.textContent = summary;
+                    target.append(details);
+                }
                 row.append(label,target,hint);
                 status.append(row);
             });
-            if (active && !data.routes.some(r=>r.active && r.compatible && !r.text_only && !r.skip_images)) {
+            if (active && !data.routes.some(r=>r.active && r.compatible && !r.text_only && !r.skip_images && !r.no_image)) {
                 note('没有可接收图片的候选目标，请检查协议和兜底设置。',true);
             }
             search.parentElement.hidden=client!=='codex' || !data.routes.some(r=>r.active && r.compatible && r.protocol!=='responses');

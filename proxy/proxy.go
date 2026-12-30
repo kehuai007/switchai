@@ -34,6 +34,7 @@ func RegisterRoutes(r *gin.Engine) {
 // openAIModelEntry 是 OpenAI /v1/models 单条记录的 JSON 形状。
 // 字段名（id / object / created / owned_by）固定：客户端按这些名字解析。
 type openAIModelEntry struct {
+	config.ModelProfile
 	ID      string `json:"id"`
 	Object  string `json:"object"`
 	Created int64  `json:"created"`
@@ -82,6 +83,7 @@ func buildModelsListResponse(mappings []config.ModelMapping) openAIModelsList {
 
 // anthropicModelEntry 是 Anthropic /v1/models 的 data[] 元素形状。
 type anthropicModelEntry struct {
+	config.ModelProfile
 	Type        string `json:"type"`
 	ID          string `json:"id"`
 	DisplayName string `json:"display_name"`
@@ -178,11 +180,32 @@ func listModelsForKey(c *gin.Context) {
 	mappings := config.GetConfig().GetActiveMappingsForKey(keyID)
 	// Anthropic SDK 必带 anthropic-version（`client.models.list()` 也带），
 	// OpenAI SDK 不会带，用它作为协议判别信号最稳定。
-	if c.GetHeader("anthropic-version") != "" {
-		c.JSON(http.StatusOK, buildAnthropicModelsList(mappings))
+	anthropic := c.GetHeader("anthropic-version") != ""
+	path := "/v1/responses"
+	if anthropic {
+		path = "/v1/messages"
+	}
+	providers := map[string]config.Provider{}
+	for _, p := range config.GetConfig().ProvidersSnapshot() {
+		providers[p.ID] = p
+	}
+	profiles := make(map[string]config.ModelProfile, len(mappings))
+	for _, m := range mappings {
+		profiles[m.UserModel] = aliasProfile(providers, m, path)
+	}
+	if anthropic {
+		resp := buildAnthropicModelsList(mappings)
+		for i, r := range resp.Data {
+			resp.Data[i].ModelProfile = profiles[r.ID]
+		}
+		c.JSON(http.StatusOK, resp)
 		return
 	}
-	c.JSON(http.StatusOK, buildModelsListResponse(mappings))
+	resp := buildModelsListResponse(mappings)
+	for i, r := range resp.Data {
+		resp.Data[i].ModelProfile = profiles[r.ID]
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // doRequestWithRetry 执行请求并在遇到 "try again" 错误时自动重试

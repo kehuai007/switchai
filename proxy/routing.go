@@ -77,11 +77,11 @@ var errEndpoint = errors.New("endpoint not supported by this provider")
 
 func endpointSupported(path string, p *config.Provider) bool { return p.SupportsEndpoint(path) }
 
-func (in *gatewayInput) restrictions(p *config.Provider, path string) string {
+func (in *gatewayInput) restrictions(p *config.Provider, path, model string) string {
 	if in == nil || path == "/v1/messages/count_tokens" {
 		return ""
 	}
-	caps := p.Capabilities
+	caps := p.Capabilities.ForModel(model)
 	switch {
 	case caps.TextOnly && in.images > 0:
 		return "text_only"
@@ -90,7 +90,7 @@ func (in *gatewayInput) restrictions(p *config.Provider, path string) string {
 	case caps.NoTools && (len(asSlice(in.payload["tools"])) > 0 || containsToolHistory(in.payload["messages"]) || containsToolHistory(in.payload["input"])):
 		return "no_tools"
 	}
-	return ""
+	return in.modalityRestriction(caps)
 }
 
 func containsToolHistory(raw any) bool {

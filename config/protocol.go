@@ -17,9 +17,10 @@ var ErrProtocol = errors.New("unsupported upstream protocol")
 
 // Restrictions are opt-in. Zero values keep all pre-existing routes eligible.
 type ProviderCapabilities struct {
-	TextOnly bool `json:"text_only,omitempty"`
-	NoTools  bool `json:"no_tools,omitempty"`
-	NoStream bool `json:"no_stream,omitempty"`
+	Models   ModelProfiles `json:"models,omitzero"`
+	TextOnly bool          `json:"text_only,omitempty"`
+	NoTools  bool          `json:"no_tools,omitempty"`
+	NoStream bool          `json:"no_stream,omitempty"`
 }
 
 // Empty is a real mode, not an alias for a fixed endpoint. Old OpenAI

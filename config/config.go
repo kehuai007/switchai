@@ -1237,7 +1237,8 @@ func (c *Config) GetActiveMappingsForKey(keyID string) []ModelMapping {
 	defer c.mu.RUnlock()
 
 	rows, err := db.Query(
-		"SELECT m.id, m.server_key_id, m.user_model, m.provider_id, m.provider_model, m.created_at "+
+		"SELECT m.id, m.server_key_id, m.user_model, m.provider_id, m.provider_model, m.created_at, "+
+			"COALESCE(m.fallback_enabled,0), m.fallback_on_image, COALESCE(m.fallback_provider_id,''), COALESCE(m.fallback_provider_model,''), m.routing_json "+
 			"FROM model_mappings m INNER JOIN providers p ON p.id = m.provider_id "+
 			"WHERE m.server_key_id = ? AND p.is_active = 1 ORDER BY m.created_at",
 		keyID,
@@ -1250,7 +1251,8 @@ func (c *Config) GetActiveMappingsForKey(keyID string) []ModelMapping {
 	var out []ModelMapping
 	for rows.Next() {
 		var m ModelMapping
-		if err := rows.Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.ServerKeyID, &m.UserModel, &m.ProviderID, &m.ProviderModel, &m.CreatedAt,
+			&m.FallbackEnabled, &m.FallbackOnImage, &m.FallbackProviderID, &m.FallbackProviderModel, &m.Routing); err != nil {
 			return out
 		}
 		out = append(out, m)
