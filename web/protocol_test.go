@@ -175,10 +175,21 @@ func TestClientPreviewReadOnly(t *testing.T) {
 			t.Fatal("secret in preview")
 		}
 	}
-	for _, v := range []string{"1.2.3", "0.177.3", "Codex Exec", "/v1/responses", "Bridge", `"compatible":false`, `"compatible":true`, `"switches":1`} {
+	for _, v := range []string{"1.2.3", "0.177.3", "Codex Exec", "/v1/responses", "Bridge", `"switches":1`} {
 		if !strings.Contains(s, v) {
 			t.Error(s)
 		}
+	}
+	var preview struct {
+		Routes []struct {
+			Protocol   string
+			Compatible bool
+		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil || len(preview.Routes) != 2 ||
+		preview.Routes[0].Protocol != "messages" || !preview.Routes[0].Compatible ||
+		preview.Routes[1].Protocol != "chat" || !preview.Routes[1].Compatible {
+		t.Fatalf("Codex should support legacy Messages and fixed Chat: %+v", preview.Routes)
 	}
 	if w = call("GET", path+"claude", ""); w.Code != 200 || strings.Contains(w.Body.String(), "1.2.3") {
 		t.Error("mixes clients")

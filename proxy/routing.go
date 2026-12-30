@@ -372,9 +372,10 @@ func firstStreamError(a *proxyAttempt) (bool, bool, error) {
 						continue
 					}
 				case "message_start":
-					// Compatibility mode commits message_start immediately. An
-					// idle timeout after it must never replay a legacy stream.
-					if a.provider.UpstreamProtocol != "" && len(meta.Message.Content) == 0 {
+					// Responses conversion can still switch on an early image
+					// rejection. Native legacy streams commit message_start immediately.
+					converted := a.run != nil && a.run.path == "/v1/responses" && a.provider.Protocol(a.run.path) == config.Messages
+					if (a.provider.UpstreamProtocol != "" || converted) && len(meta.Message.Content) == 0 {
 						a.noteUsage([]byte(data))
 						continue
 					}

@@ -60,7 +60,9 @@ func (p Provider) SupportsEndpoint(path string) bool {
 	case "/v1/messages/count_tokens":
 		return p.Protocol(path) == Messages
 	case "/v1/responses":
-		return p.Protocol(path) != Gemini && (p.UpstreamProtocol != "" || p.IsOpenAIFormat)
+		// Legacy Anthropic bridges use the Messages converter with Bearer auth.
+		proto := p.Protocol(path)
+		return proto == Responses || proto == Chat || proto == Messages
 	}
 	return false
 }

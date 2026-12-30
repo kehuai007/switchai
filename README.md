@@ -197,7 +197,7 @@ sudo ./switchai-linux-amd64 -uninstall
 
 管理概览 → API 提供商 → 接入模板。选择 Anthropic Messages、OpenAI Chat、OpenAI Responses 或 Gemini 原生，查看请求示例并预填上游协议。示例使用 `SWITCHAI_URL`、`SWITCHAI_KEY` 和模型别名。
 
-旧配置与旧版模板未设置 `upstream_protocol`，继续按 `is_openai_format` 路由。`preferred_api` 只保留模板偏好。要让只支持 Chat 的旧桥接接收 Codex 请求，请在「编辑 → 上游协议」中明确选择 OpenAI Chat Completions。改回原兼容模式即可恢复原路由。
+旧配置与旧版模板未设置 `upstream_protocol`，继续按 `is_openai_format` 路由。`preferred_api` 只保留模板偏好。原有 Anthropic 兼容模式会自动将 Codex Responses 请求转换为 Messages，主用和备用供应商都沿用 Bearer 鉴权，无需重新保存配置。要让只支持 Chat 的旧桥接接收 Codex 请求，请在「编辑 → 上游协议」中明确选择 OpenAI Chat Completions。改回原兼容模式即可恢复原路由。
 
 导出 JSON 只包含版本、名称、协议、能力限制、地址和模型清单，剔除地址中的登录信息、查询参数和片段。文件可能含内网地址，分享前请复核。导入先预览，跳过同名或接入配置重复的条目，可取消或选择部分导入。最多 100 条、1 MiB。新供应商默认停用且无密钥，需自行填好密钥后启用。导入不会更改现有密钥和模型映射。
 
@@ -259,7 +259,7 @@ SwitchAI 在 `user_model` 与 `provider_model` 之间建立解耦：
 
 | 上游设置 | Claude Messages 入站 | OpenAI Chat 入站 | Codex Responses 入站 | Messages 计数 |
 | --- | --- | --- | --- | --- |
-| Anthropic 兼容模式 | 原生 | 转 Messages | 跳过 | 原生 |
+| Anthropic 兼容模式 | 原生 | 转 Messages | 转 Messages | 原生 |
 | OpenAI 兼容模式 | 转 Chat | 原生 | 原生 | 跳过 |
 | `messages` | 原生 | 转 Messages | 转 Messages | 原生 |
 | `chat` | 转 Chat | 原生 | 转 Chat | 跳过 |

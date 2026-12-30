@@ -36,6 +36,22 @@ Content-Type: application/json
 }
 ```
 
+#### Responses (OpenAI 格式)
+
+```http
+POST /v1/responses
+Content-Type: application/json
+
+{
+  "model": "模型别名",
+  "input": "Hello",
+  "max_output_tokens": 128,
+  "stream": false
+}
+```
+
+用服务器密钥下的模型别名替换示例值。Anthropic 兼容模式会将请求转到 `/v1/messages`，沿用供应商的 Bearer 鉴权，客户端仍收到 Responses 格式的结果。图片可通过 `input_image` 传入 Base64 数据 URL 或图片链接。使用 `previous_response_id`、托管工具或文件 ID 时需配置能保留这些字段的原生 Responses 目标。
+
 #### Messages (Anthropic/Claude 格式)
 
 ```http

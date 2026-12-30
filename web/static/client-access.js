@@ -6,7 +6,7 @@ const ClientAccess = (() => {
         chat: 'OpenAI Chat', messages: 'Anthropic Messages', responses: 'OpenAI Responses', gemini: 'Gemini 原生'
     };
     const hints = {
-        false: '原有 Messages 路径，兼容 Chat 客户端。Codex 会跳过此目标。',
+        false: '使用 Bearer 鉴权。Chat 和 Codex Responses 请求自动转为 /v1/messages。',
         true: '按原规则转发。Codex 走 /v1/responses，其他客户端走 /v1/chat/completions。',
         chat: '固定使用 /v1/chat/completions。支持 Claude Code 和 Codex 转换。',
         messages: '固定使用 /v1/messages，使用 x-api-key。支持 Codex 转换和 Claude 计数。',

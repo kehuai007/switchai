@@ -124,7 +124,11 @@ func TestMultiHopImages(t *testing.T) {
 				if an != 0 || bn != 1 {
 					t.Fatal(an, bn)
 				}
-			case "responses", "text-only":
+			case "responses":
+				if bn != 1 || bc.path != msgPath || capturedImages(bc.body) != "u" || cc.path != responsesPath || !strings.Contains(cc.body, `"input_image"`) {
+					t.Fatalf("expected native → Messages → native with the original image: %+v", r.Route)
+				}
+			case "text-only":
 				if bn != 0 {
 					t.Fatal(bn)
 				}

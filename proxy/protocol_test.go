@@ -14,6 +14,7 @@ import (
 	"switchai/stats"
 )
 
+const legacyMessages = "legacy-messages"
 const responsesPath = "/v1/responses"
 const rImages = `{"model":"alias-fb","instructions":"role","max_output_tokens":48,"input":[{"role":"user","content":[{"type":"input_text","text":"read"},{"type":"input_image","image_url":"data:image/png;base64,` + pngFixture + `"},{"type":"input_image","image_url":"` + urlFixture + `"}]}]}`
 const rOK = `{"id":"resp_a","model":"m2","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"yes"}]}],"usage":{"input_tokens":13,"input_tokens_details":{"cached_tokens":9},"output_tokens":2}}`
@@ -31,8 +32,11 @@ func protocolEnv(t *testing.T, first, second string, a, b *fixtureServer) (*conf
 			continue
 		}
 		p := cfg.GetProviderByID(id)
-		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"upstream_protocol":%q}`, proto)), p); err != nil {
-			t.Fatal(err)
+		if proto == legacyMessages {
+			p.IsOpenAIFormat = false
+			p.UpstreamProtocol = ""
+		} else {
+			p.UpstreamProtocol = proto
 		}
 		if err := cfg.UpdateProvider(id, *p); err != nil {
 			t.Fatal(err)
@@ -56,8 +60,37 @@ func expectParts(t *testing.T, s string, parts ...string) {
 		}
 	}
 }
+
+func TestLegacyMessagesResponsesBearer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != msgPath || r.Header.Get("Authorization") != "Bearer primary-key" || r.Header.Get("X-Api-Key") != "" {
+			t.Error("expected Messages with the provider's Bearer credential only")
+		}
+		b, _ := io.ReadAll(r.Body)
+		expectParts(t, string(b), `"model":"m"`, `"messages":`, `"role":"user"`, `"ping"`, `"max_tokens":42`)
+		if strings.Contains(string(b), `"input":`) {
+			t.Error("Responses input leaked to Messages")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, aOK)
+	}))
+	defer srv.Close()
+	a := &fixtureServer{server: srv}
+	_, key := protocolEnv(t, legacyMessages, "-", a, a)
+	w := sendGatewayRequest(key, responsesPath, `{"model":"alias-fb","input":"ping","max_output_tokens":42}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", w.Code, w.Body)
+	}
+	expectParts(t, w.Body.String(), `"object":"response"`, `"status":"completed"`, `"type":"output_text"`, `"text":"yes"`)
+	if r := onlyRoute(t); r.AttemptCount != 1 || r.Route[0].Protocol != "Messages" || r.OutputTokens != 2 {
+		t.Fatal(r.Route)
+	}
+}
+
 func TestProtocolImageFailover(t *testing.T) {
 	for _, tc := range []struct{ primary, backup, path, body, reply, wire, proto, images string }{
+		{legacyMessages, "responses", responsesPath, rImages, rOK, responsesPath, "Responses", "input_image"},
+		{"responses", legacyMessages, responsesPath, rImages, aOK, msgPath, "Messages", "bu"},
 		{"responses", "chat", responsesPath, rImages, cOK, chatPath, "Chat", "BU"},
 		{"chat", "messages", responsesPath, rImages, aOK, msgPath, "Messages", "bu"},
 		{"messages", "responses", msgPath, aFixture, rOK, responsesPath, "Responses", "input_image"},
@@ -107,6 +140,8 @@ func TestProtocolUnrepresentable(t *testing.T) {
 		{"messages", responsesPath, `{"input":[{"type":"function_call_output","call_id":"c","output":[{"type":"input_image","file_id":"file_123"}]}]}`},
 		{"responses", msgPath, `{"tools":[{"type":"web_search_20250305"}],"messages":[]}`},
 		{"gemini", msgPath, `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"absent","content":"x"}]}]}`},
+		{"gemini", responsesPath, `{"input":"read"}`},
+		{legacyMessages, responsesPath, `{"previous_response_id":"resp_1","input":"next"}`},
 		{"gemini", msgPath + "/count_tokens", `{"messages":[]}`},
 		{"responses", msgPath + "/count_tokens", `{"messages":[]}`},
 	} {
@@ -375,6 +410,49 @@ func TestProtocolKeepsFileReferenceForNativeFallback(t *testing.T) {
 		t.Fatal(n, m, w.Body)
 	}
 	expectParts(t, cap.body, "file-original", "function_call_output")
+}
+
+func TestLegacyResponsesStreamImageRejection(t *testing.T) {
+	const start = `{"type":"message_start","message":{"content":[],"usage":{"input_tokens":11}}}`
+	const text = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}`
+	const reject = `{"type":"error","error":{"message":"This model does not support images"}}`
+	for _, phase := range []string{"before-content", "after-content"} {
+		t.Run(phase, func(t *testing.T) {
+			events := []string{start}
+			if phase == "after-content" {
+				events = append(events, text)
+			}
+			a := imageUpstream(t, 200, sseEvents(append(events, reject)...))
+			b := imageUpstream(t, 200, sseEvents(
+				`{"type":"message_start","message":{"content":[],"usage":{"input_tokens":4}}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"seen"}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`,
+				`{"type":"message_stop"}`))
+			_, key := protocolEnv(t, legacyMessages, legacyMessages, a, b)
+			w := sendGatewayRequest(key, responsesPath, `{"stream":true,`+rImages[1:])
+			n, first := a.capture()
+			m, last := b.capture()
+			rec := onlyRoute(t)
+			if n != 1 || capturedImages(first.body) != "bu" || w.Code != 200 {
+				t.Fatalf("primary sent %d, HTTP %d, route %+v", n, w.Code, rec.Route)
+			}
+			if phase == "after-content" {
+				if m != 0 || rec.StatusCode != 502 || strings.Contains(w.Body.String(), "response.completed") {
+					t.Fatalf("replayed or completed an interrupted stream: %+v", rec.Route)
+				}
+				expectParts(t, w.Body.String(), "partial", "event: error", `"code":"upstream_error"`)
+				return
+			}
+			if m != 1 || capturedImages(last.body) != "bu" || rec.Route[0].Reason != "image_unsupported" || rec.Route[0].TotalTokens != 11 || rec.TotalTokens != 6 {
+				t.Fatalf("unexpected fallback/usage: %d, %+v", rec.TotalTokens, rec.Route)
+			}
+			expectParts(t, last.body, `"model":"m2"`)
+			expectParts(t, w.Body.String(), "seen", "response.completed")
+			if strings.Count(w.Body.String(), "event: response.created") != 1 || strings.Contains(w.Body.String(), "event: error") {
+				t.Fatal("rejected stream reached the client")
+			}
+		})
+	}
 }
 
 func TestMetadataBeforeImageRejection(t *testing.T) {
